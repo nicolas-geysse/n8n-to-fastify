@@ -1326,6 +1326,7 @@ ${legacyItemsBinding}      const result = await (async () => {
         const target = ctx.getNode(nodeName);
         return {
           isExecuted: target.isExecuted,
+          get params() { return readNodeParameters(nodeName); },
           first: () => target.first() ?? { json: {} },
           item: target.item ?? { json: {} },
           all: target.all,
@@ -2032,8 +2033,16 @@ ${legacyBinding}${inputBinding}${itemsBinding}${execution}
 ` : "";
       const legacyImport = legacyNodes.size > 0 ? `import { createLegacyNodeReferences } from '${runtimePrefix}/code-context';
 ` : "";
-      const workflowNodeNames = legacyNodes.size > 0 || wf.nodes.some(isCodeNode) ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map((node) => node.name))});
+      const hasCode = wf.nodes.some((node) => !node.disabled && isCodeNode(node));
+      const workflowNodeNames = legacyNodes.size > 0 || hasCode ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map((node) => node.name))});
 ` : "";
+      const parametersJson = hasCode ? JSON.stringify(wf.nodes.map((node) => [node.name, node.parameters ?? {}])) : "";
+      const parameterLookup = parametersJson && `  let nodeParameters: Map<string, Record<string, any>> | undefined;
+  const readNodeParameters = (name: string) => {
+    nodeParameters ??= new Map(JSON.parse(${JSON.stringify(parametersJson)}));
+    return nodeParameters.get(name)!;
+  };
+`;
       const nodesByName = new Map(wf.nodes.map((node) => [node.name, node]));
       const rabbitMqImport = wf.nodes.some((node) => node.type === rabbitMqPublisherType) ? `import { publishRabbitMq } from '${runtimePrefix}/rabbitmq';
 ` : "";
@@ -2204,7 +2213,7 @@ export async function ${functionName}(
 ): Promise<{ items: N8nItem[]; context: WorkflowContext }> {
   const ctx = parentCtx || new WorkflowContext();
   const $env = process.env;
-${declCode}
+${parameterLookup}${declCode}
 ${bodyCode}
   const finalItems = ${returnItemsExpr};
   return { items: finalItems, context: ctx };

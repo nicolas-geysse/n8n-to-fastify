@@ -43,9 +43,21 @@ export class CodeGenerator {
     const legacyImport = legacyNodes.size > 0
       ? `import { createLegacyNodeReferences } from '${runtimePrefix}/code-context';\n`
       : '';
-    const workflowNodeNames = legacyNodes.size > 0 || wf.nodes.some(isCodeNode)
+    const hasCode = wf.nodes.some(node => !node.disabled && isCodeNode(node));
+    const workflowNodeNames = legacyNodes.size > 0 || hasCode
       ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map(node => node.name))});\n`
       : '';
+    // Code may choose a node by name at runtime, including a skipped node.
+    // Serialize only exported parameters and materialize them on first access per invocation.
+    const parametersJson = hasCode
+      ? JSON.stringify(wf.nodes.map(node => [node.name, node.parameters ?? {}]))
+      : '';
+    const parameterLookup = parametersJson && `  let nodeParameters: Map<string, Record<string, any>> | undefined;
+  const readNodeParameters = (name: string) => {
+    nodeParameters ??= new Map(JSON.parse(${JSON.stringify(parametersJson)}));
+    return nodeParameters.get(name)!;
+  };
+`;
     const nodesByName = new Map(wf.nodes.map(node => [node.name, node]));
     const rabbitMqImport = wf.nodes.some((node) => node.type === rabbitMqPublisherType)
       ? `import { publishRabbitMq } from '${runtimePrefix}/rabbitmq';\n`
@@ -259,7 +271,7 @@ export async function ${functionName}(
 ): Promise<{ items: N8nItem[]; context: WorkflowContext }> {
   const ctx = parentCtx || new WorkflowContext();
   const $env = process.env;
-${declCode}
+${parameterLookup}${declCode}
 ${bodyCode}
   const finalItems = ${returnItemsExpr};
   return { items: finalItems, context: ctx };

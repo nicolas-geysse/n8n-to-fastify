@@ -232,6 +232,7 @@ ${legacyItemsBinding}      const result = await (async () => {
         const target = ctx.getNode(nodeName);
         return {
           isExecuted: target.isExecuted,
+          get params() { return readNodeParameters(nodeName); },
           first: () => target.first() ?? { json: {} },
           item: target.item ?? { json: {} },
           all: target.all,
