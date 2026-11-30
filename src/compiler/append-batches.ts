@@ -1,5 +1,6 @@
 import type { N8nNode, ParsedWorkflow } from './core-parser';
 import type { BatchEdge } from '../runtime/append-batches';
+import { isPositionMerge } from './mappers/position-merge';
 
 export function planAppendBatches(workflow: ParsedWorkflow) {
   const merges = new Set(workflow.executionOrder === 'v1' ? workflow.nodes.filter(node =>
@@ -7,14 +8,26 @@ export function planAppendBatches(workflow: ParsedWorkflow) {
     (node.parameters?.mode ?? 'append') === 'append' && node.incomingConnections?.length
   ).map(node => node.name) : []);
 
-  const tracked = new Set<string>();
   const nodes = new Map(workflow.nodes.map(node => [node.name, node]));
-  const visit = (name: string) => {
-    if (tracked.has(name)) return;
-    tracked.add(name);
-    for (const edge of nodes.get(name)?.incomingConnections ?? []) visit(edge.sourceNode);
-  };
-  merges.forEach(visit);
+  const tracked = new Set(merges.size ? nodes.keys() : []);
+  const waiting = new Set(merges.size ? [
+    ...merges,
+    ...workflow.nodes.filter(node => !node.disabled && isPositionMerge(node)).map(node => node.name),
+  ] : []);
+  const parents = [...waiting].map(name => {
+    const ancestors = new Set([name]);
+    const visit = (node: string) => {
+      for (const edge of nodes.get(node)?.incomingConnections ?? []) {
+        if (!ancestors.has(edge.sourceNode)) {
+          ancestors.add(edge.sourceNode);
+          visit(edge.sourceNode);
+        }
+      }
+    };
+    visit(name);
+    ancestors.delete(name);
+    return [name, [...ancestors].filter(parent => waiting.has(parent))] as const;
+  });
 
   const edges = new Map<string, BatchEdge[]>();
   for (const [fallback, source] of workflow.orderedNodes.entries()) {
@@ -59,5 +72,5 @@ export function planAppendBatches(workflow: ParsedWorkflow) {
       return index < 0 ? undefined : remaining.splice(index, 1)[0];
     }).filter(edge => edge !== undefined);
   };
-  return { merges, tracked, orderedEdges };
+  return { merges, tracked, orderedEdges, parents };
 }
