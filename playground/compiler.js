@@ -403,7 +403,7 @@
       const schedule = pollingLoops.length ? projectPollingSchedule(nodes, connections, pollingLoops) : { nodes, connections };
       const entryGroups = new Map(pollingLoops.map((loop) => [loop.entry, loop.nodes]));
       const nodeByName = new Map(nodes.map((node) => [node.name, node]));
-      const orderedNodes = this.topologicalSort(schedule.nodes, schedule.connections, useCanvasOrder).flatMap((node) => entryGroups.get(node.name)?.map((name2) => nodeByName.get(name2)) ?? [node]);
+      const orderedNodes = this.topologicalSort(schedule.nodes, schedule.connections, useCanvasOrder).flatMap((node) => entryGroups.get(node.name)?.map((name) => nodeByName.get(name)) ?? [node]);
       return {
         id,
         name,
@@ -1101,6 +1101,18 @@
       }
     }
     return [...upstream];
+  }
+
+  // src/compiler/mappers/switch-errors.ts
+  function continuesSwitchOnRegularOutput(node) {
+    const params = node.parameters;
+    const rules = params?.rules?.values;
+    return node.type === "n8n-nodes-base.switch" && node.typeVersion === 3.2 && node.onError === "continueRegularOutput" && (params?.mode ?? "rules") === "rules" && (params?.options?.allMatchingOutputs ?? false) === false && Array.isArray(rules) && rules.length > 0 && rules.every((rule) => {
+      const group = rule?.conditions;
+      const conditions = group?.conditions;
+      const operator = conditions?.[0]?.operator;
+      return group?.options?.typeValidation === "strict" && group.options.version === 2 && Array.isArray(conditions) && conditions.length === 1 && operator?.type === "boolean" && (operator.operation === "true" || operator.operation === "false");
+    });
   }
 
   // src/compiler/mappers/code-errors.ts
@@ -1841,10 +1853,22 @@ ${legacyItemsBinding}      const result = await (async function (this: { helpers
           send(item, ${fallbackPort});
           matched = true;
         }` : "";
-      const predicates = rules.map((rule) => `(item: N8nItem) => (${rule.conditions ? this.parseConditions(rule.conditions) : "false"})`);
-      const matchRules = `
-      const predicates = [${predicates.join(", ")}];
-      for (const item of source) {
+      const continueErrors = continuesSwitchOnRegularOutput(ctx.node);
+      const predicates = rules.map((rule) => {
+        if (!continueErrors) {
+          return `(item: N8nItem) => (${rule.conditions ? this.parseConditions(rule.conditions) : "false"})`;
+        }
+        const [condition] = rule.conditions.conditions;
+        const value = condition.leftValue === null ? "null" : ExpressionParser.parse(condition.leftValue, "firstInputItem");
+        return `(item: N8nItem) => {
+        const value = ${value};
+        if (value != null && typeof value !== 'boolean') {
+          throw new Error('Switch expected a boolean condition value');
+        }
+        return (value ?? false) === ${condition.operator.operation};
+      }`;
+      });
+      const routeRules = `
         let matched = false;
         for (const [port, matches] of predicates.entries()) {
           if (matches(item)) {
@@ -1854,8 +1878,27 @@ ${legacyItemsBinding}      const result = await (async function (this: { helpers
           }
         }
         ${fallbackCode}
-        if (matched) routed.push(item);
-      }`;
+        if (matched) routed.push(item);`;
+      const matchRules = `
+      const predicates = [${predicates.join(", ")}];
+      ${continueErrors ? `for (const [index, input] of source.entries()) {
+        try {
+          const item = { ...input, pairedItem: { item: index } };
+          ${routeRules}
+        } catch (error) {
+          const item: N8nItem = { json: { error: error instanceof Error ? error.message : String(error) } };
+          if (source.length === 1) item.pairedItem = { item: 0 };
+          send(item, 0);
+          routed.push(item);
+        }
+      }
+      ${rules.length === 1 && fallback !== "extra" ? `
+      const output = outputs.get(0);
+      if (output?.length === source.length) {
+        output.forEach((item, index) => { item.pairedItem ??= { item: index }; });
+      }` : ""}` : `for (const item of source) {
+        ${routeRules}
+      }`}`;
       const matchExpression = `
       const numberOutputs = source.length > 0
         ? ((item: N8nItem) => (${ExpressionParser.parse(params.numberOutputs ?? 4, "firstInputItem")}))(source[0])
@@ -2206,19 +2249,17 @@ ${steps.join(`,
     if (!node.disabled || workflow.triggers.includes(node) || node.type.toLowerCase().endsWith("trigger"))
       return;
     const outputs = Object.entries(workflow.connections[node.name] ?? {});
-    let hasOutgoing = false;
     for (const [type, ports] of outputs) {
       for (const [port, targets] of ports.entries()) {
         if (!targets?.length)
           continue;
         if (type !== "main" || port !== 0)
           return;
-        hasOutgoing = true;
       }
     }
     let hasIncoming = false;
-    for (const outputs2 of Object.values(workflow.connections)) {
-      for (const [type, ports] of Object.entries(outputs2)) {
+    for (const outputs of Object.values(workflow.connections)) {
+      for (const [type, ports] of Object.entries(outputs)) {
         for (const targets of ports) {
           for (const target of targets ?? []) {
             if (target?.node !== node.name)
@@ -2230,10 +2271,7 @@ ${steps.join(`,
         }
       }
     }
-    if (hasIncoming)
-      return "passthrough";
-    if (!hasOutgoing)
-      return "skip";
+    return hasIncoming ? "passthrough" : "skip";
   }
 
   // src/compiler/mappers/linked-llm.ts
@@ -2547,7 +2585,14 @@ ${nodeCode.trim()}
         }
         bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode);
       });
-      const lastNodeName = wf.orderedNodes.filter((node) => !modelSubnodes.has(node) && disabledModes.get(node) !== "skip" && (node.type !== stopAndErrorType || node.disabled)).at(-1)?.name;
+      const inactiveNodes = new Set;
+      for (const node of wf.orderedNodes) {
+        const incoming = node.incomingConnections ?? [];
+        if (disabledModes.get(node) === "skip" || incoming.length > 0 && incoming.every((connection) => inactiveNodes.has(connection.sourceNode))) {
+          inactiveNodes.add(node.name);
+        }
+      }
+      const lastNodeName = wf.orderedNodes.filter((node) => !modelSubnodes.has(node) && !inactiveNodes.has(node.name) && (node.type !== stopAndErrorType || node.disabled)).at(-1)?.name;
       const returnItemsExpr = wf.useCanvasOrder ? "workflowItems" : lastNodeName ? `(ctx.getNode(${JSON.stringify(lastNodeName)})?.all() || [{ json: item.json }])` : `inputItems`;
       const workflowNodeNames = legacyNodes.size > 0 || needsNodeParameters ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map((node) => node.name))});
 ` : "";
