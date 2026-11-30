@@ -43,6 +43,7 @@ export interface ParsedWorkflow {
   triggers: N8nNode[];
   useCanvasOrder?: boolean;
   pollingLoops?: PollingLoopPlan[];
+  executionOrder?: 'v0' | 'v1';
 }
 
 /**
@@ -136,6 +137,7 @@ export class CoreWorkflowParser {
       triggers,
       useCanvasOrder,
       pollingLoops,
+      executionOrder: json.settings?.executionOrder,
     };
   }
 
