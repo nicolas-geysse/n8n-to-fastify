@@ -165,7 +165,7 @@ export default ({ items, parameters }) => items.map((_, index) => ({
 }));
 ```
 
-Use a trusted, self-contained `.mjs` or `.ts` module. The compiler copies selected modules into the generated service and merges their optional `dependencies` into its package manifest. Each adapter receives the input batch, basic `node` metadata, and a `parameters(index = 0)` function that evaluates the listed top-level parameters using the workflow context. Adapters return an array of n8n items for main output 0, synchronously or asynchronously. Read credentials from the runtime environment. Set `handlesRetries` to `true` when the module implements retry behavior using `node.retryOnFail`, `node.maxTries`, and `node.waitBetweenTries`.
+Use a trusted, self-contained `.mjs` or `.ts` module. The compiler copies selected modules into the generated service and merges their optional `dependencies` into its package manifest. Each adapter receives the input batch, basic `node` metadata, and a `parameters(index = 0)` function that evaluates the listed top-level parameters using the workflow context. Adapters may return synchronously or asynchronously. Omit `outputCount` or set it to `1` to return a flat item array on port 0. For multiple main outputs, set `outputCount` to a positive integer greater than one and return exactly that many item arrays in port order. For example, `[[firstItem], [], [thirdItem]]` sends items to ports 0 and 2 and leaves port 1 inactive. Read credentials from the runtime environment. Set `handlesRetries` to `true` when the module implements retry behavior using `node.retryOnFail`, `node.maxTries`, and `node.waitBetweenTries`.
 
 ---
 
