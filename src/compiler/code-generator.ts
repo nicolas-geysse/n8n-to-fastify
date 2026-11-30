@@ -70,9 +70,6 @@ export class CodeGenerator {
     const retryImport = retryNodes.length > 0
       ? `import { runWithNodeRetry${retryNodes.some(node => node.type === 'n8n-nodes-base.httpRequest') ? ', settleRetryRequests' : ''} } from '${runtimePrefix}/node-retry';\n`
       : '';
-    const workflowNodeNames = legacyNodes.size > 0 || wf.nodes.some(node => usesCodeNodeLookups(node) || usesCodeItemMatching(node))
-      ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map(node => node.name))});\n`
-      : '';
     const nodesByName = new Map(wf.nodes.map(node => [node.name, node]));
     const batchLookup = wf.nodes.some(node => !node.disabled && usesCodeItemMatching(node))
       ? 'getItemMatchingBatches' : 'getNodeOutputBatches';
@@ -118,7 +115,7 @@ export class CodeGenerator {
 import { n8n, N8nItem } from '${runtimePrefix}/n8n-helper';
 ${communityImports}import { executeSubworkflow, registerWorkflow } from '${runtimePrefix}/workflow-registry';
 ${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
-${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}${workflowNodeNames}
+${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}
 ${retryImport}const DateTime = {
   now: () => ({
     toString: () => new Date().toISOString(),
@@ -154,6 +151,7 @@ ${retryImport}const DateTime = {
     const loops = wf.pollingLoops ?? [];
     const loopsByMember = new Map(loops.flatMap(loop => loop.nodes.map(name => [name, loop] as const)));
     const terminalNames = new Set(loops.flatMap(loop => 'terminalExits' in loop ? loop.terminalExits.map(exit => exit.target) : []));
+    let needsNodeParameters = false;
     const mapNode = (node: N8nNode, previousVariableName: string) => {
       const varName = nodeVarMap.get(node.name)!;
       if (disabledModes.get(node) === 'passthrough') return `
@@ -165,6 +163,7 @@ ${retryImport}const DateTime = {
       if (chains.has(node)) {
         return mapLinkedLlmChain({ node, workflowName: wf.name, variableName: varName, previousVariableName }, chains.get(node) ?? null);
       }
+      needsNodeParameters ||= usesCodeNodeLookups(node) || usesCodeItemMatching(node);
       return NodeMappers.mapNode({
         node,
         workflowName: wf.name,
@@ -258,9 +257,23 @@ ${nodeCode.trim()}
       ? `(ctx.getNode(${JSON.stringify(lastNodeName)})?.all() || [{ json: item.json }])`
       : `inputItems`;
 
+    const workflowNodeNames = legacyNodes.size > 0 || needsNodeParameters
+      ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map(node => node.name))});\n`
+      : '';
+    // A dynamic lookup can reference any exported node, including a skipped one.
+    // Parse on first access so each invocation gets its own parameter objects.
+    const parametersJson = needsNodeParameters
+      ? JSON.stringify(wf.nodes.map(node => [node.name, node.parameters ?? {}]))
+      : '';
+    const parameterLookup = parametersJson && `  let nodeParameters: Map<string, Record<string, any>> | undefined;
+  const readNodeParameters = (name: string) => {
+    nodeParameters ??= new Map(JSON.parse(${JSON.stringify(parametersJson)}));
+    return nodeParameters.get(name)!;
+  };
+`;
     const keys = Array.from(new Set([wf.id, wf.name, wf.fileName])).filter(Boolean);
 
-    return `${httpContinuationImport}${httpErrorOutputImport}${imports}
+    return `${httpContinuationImport}${httpErrorOutputImport}${imports}${workflowNodeNames}
 export async function ${functionName}(
   inputItems: N8nItem[] = [{ json: {} }],
   parentCtx?: WorkflowContext,
@@ -268,7 +281,7 @@ export async function ${functionName}(
 ): Promise<{ items: N8nItem[]; context: WorkflowContext }> {
   const ctx = parentCtx || new WorkflowContext();
   const $env = process.env;
-${declCode}
+${parameterLookup}${declCode}
 ${bodyCode}
   const finalItems = ${returnItemsExpr};
   return { items: finalItems, context: ctx };

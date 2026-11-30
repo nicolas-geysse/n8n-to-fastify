@@ -163,6 +163,7 @@ export class NodeMappers {
         if (!workflowNodeNames.has(name)) throw new Error("Referenced node doesn't exist");
         const target = ctx.getNode(name);
         return {
+          get params() { return readNodeParameters(name); },
           first: () => target.first() ?? { json: {} },
           item: target.item ?? { json: {} },
           all: target.all,${itemMatching ? `\n          itemMatching: (index: number) => ctx.getLinkedItem(name, currentItems, index),` : ''}
