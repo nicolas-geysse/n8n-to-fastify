@@ -2249,14 +2249,12 @@ ${steps.join(`,
     if (!node.disabled || workflow.triggers.includes(node) || node.type.toLowerCase().endsWith("trigger"))
       return;
     const outputs = Object.entries(workflow.connections[node.name] ?? {});
-    let hasOutgoing = false;
     for (const [type, ports] of outputs) {
       for (const [port, targets] of ports.entries()) {
         if (!targets?.length)
           continue;
         if (type !== "main" || port !== 0)
           return;
-        hasOutgoing = true;
       }
     }
     let hasIncoming = false;
@@ -2273,10 +2271,7 @@ ${steps.join(`,
         }
       }
     }
-    if (hasIncoming)
-      return "passthrough";
-    if (!hasOutgoing)
-      return "skip";
+    return hasIncoming ? "passthrough" : "skip";
   }
 
   // src/compiler/mappers/linked-llm.ts
@@ -2590,7 +2585,14 @@ ${nodeCode.trim()}
         }
         bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode);
       });
-      const lastNodeName = wf.orderedNodes.filter((node) => !modelSubnodes.has(node) && disabledModes.get(node) !== "skip" && (node.type !== stopAndErrorType || node.disabled)).at(-1)?.name;
+      const inactiveNodes = new Set;
+      for (const node of wf.orderedNodes) {
+        const incoming = node.incomingConnections ?? [];
+        if (disabledModes.get(node) === "skip" || incoming.length > 0 && incoming.every((connection) => inactiveNodes.has(connection.sourceNode))) {
+          inactiveNodes.add(node.name);
+        }
+      }
+      const lastNodeName = wf.orderedNodes.filter((node) => !modelSubnodes.has(node) && !inactiveNodes.has(node.name) && (node.type !== stopAndErrorType || node.disabled)).at(-1)?.name;
       const returnItemsExpr = wf.useCanvasOrder ? "workflowItems" : lastNodeName ? `(ctx.getNode(${JSON.stringify(lastNodeName)})?.all() || [{ json: item.json }])` : `inputItems`;
       const workflowNodeNames = legacyNodes.size > 0 || needsNodeParameters ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map((node) => node.name))});
 ` : "";
