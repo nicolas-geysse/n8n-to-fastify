@@ -120,3 +120,48 @@ test('v1 rejects a shared Stop and Error target that would run after a sibling r
   for (const source of ['Exhausted', 'Outside']) graph.connections[source].main[0][0].node = 'Stop';
   expect(() => CoreWorkflowParser.parseWorkflow(graph, 'shared-stop')).toThrow('Cyclic dependency detected');
 });
+
+test('v1 polling preserves completed batches when a deferred Append delivers more work', async () => {
+  const graph = fixture('v1');
+  const target = (name: string, index = 0) => ({ node: name, type: 'main', index });
+  graph.nodes.push(
+    { name: 'Start', type: 'n8n-nodes-base.code', typeVersion: 2, position: [-500, 0],
+      parameters: { jsCode: 'return $input.all();' } },
+    { name: 'Inactive input', type: 'n8n-nodes-base.if', typeVersion: 2.2, position: [-400, 100],
+      parameters: { conditions: { conditions: [{ leftValue: '={{ false }}', operator: { type: 'boolean', operation: 'true' } }] } } },
+    { name: 'Deferred Append', type: 'n8n-nodes-base.merge', typeVersion: 3.2, position: [-300, 100],
+      parameters: { mode: 'append' } },
+    { name: 'Prepare late batch', type: 'n8n-nodes-base.code', typeVersion: 2, position: [-200, 100],
+      parameters: { jsCode: 'return $input.all().map(({ json }) => ({ json: { ...json, label: "reset" } }));' } },
+  );
+  Object.assign(graph.connections, {
+    Start: { main: [[target('Seed'), target('Deferred Append'), target('Inactive input')]] },
+    'Inactive input': { main: [[target('Deferred Append', 1)], []] },
+    'Deferred Append': { main: [[target('Prepare late batch')]] },
+    'Prepare late batch': { main: [[target('Seed')]] },
+  });
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'n2f-polling-late-append-'));
+  try {
+    const source = path.join(dir, 'returns.json');
+    const output = path.join(dir, 'service');
+    writeFileSync(source, JSON.stringify(graph));
+    const compile = Bun.spawnSync([process.execPath, path.resolve('bin/cli.ts'), 'compile', source, '--out', output, '--strict']);
+    expect(compile.stderr.toString()).toBe('');
+    expect(compile.exitCode).toBe(0);
+    const { workflow_returns } = await import(path.join(output, 'workflows', 'returns.ts'));
+    const events: string[] = [];
+    const { context } = await workflow_returns([{ json: { label: 'wait', attempt: 0, events } }]);
+
+    expect(events).toEqual([
+      'Primary:wait:0', 'Fallback:wait:0', 'Primary:wait:1', 'Report:wait:1',
+      'Primary:reset:0', 'Fallback:reset:0', 'Primary:reset:1', 'Fallback:reset:1', 'Report:reset:1',
+    ]);
+    expect(context.getNode('Collect').all()).toEqual([
+      { json: { batch: [{ label: 'wait', attempt: 1 }] } },
+      { json: { batch: [{ label: 'reset', attempt: 1 }] } },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

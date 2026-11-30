@@ -9,7 +9,7 @@ export interface NodeAccessor {
   all: () => N8nItem[];
 }
 
-interface PollingRun {
+export interface PollingRun {
   nodes: string[];
   decision: string;
   backEdge: { source: string; output: number };
@@ -157,6 +157,7 @@ export class WorkflowContext {
     nodeName: string,
     batches: N8nItem[][],
     run: (items: N8nItem[]) => Promise<void>,
+    preserveOutputs = false,
   ): Promise<void> {
     const runAndLinkOutputs = async (input: N8nItem[]) => {
       await run(input);
@@ -167,13 +168,13 @@ export class WorkflowContext {
         this.itemMatching?.record(nodeName, input, output);
       }
     };
-    if (batches.length < 2) {
-      if (batches.length === 1) await runAndLinkOutputs(batches[0]);
+    if (!batches.length) return;
+    if (batches.length === 1 && !preserveOutputs) {
+      await runAndLinkOutputs(batches[0]);
       return;
     }
 
-    const byPort = new Map<number, N8nItem[][]>();
-    const all: N8nItem[][] = [];
+    const { byPort, all } = this.collectPriorBatches(nodeName, preserveOutputs);
     for (const input of batches) {
       this.clearNodeOutput(nodeName);
       await runAndLinkOutputs(input);
@@ -198,13 +199,14 @@ export class WorkflowContext {
     plan: PollingRun,
     initialBatches: N8nItem[][],
     runAttempt: (items: N8nItem[], assertCanRetry: () => void) => Promise<void>,
+    onExit?: (port: number, inputIndex: number, attempt: number) => void,
+    preserveOutputs = false,
   ): Promise<void> {
     if (!initialBatches.some(batch => batch.length)) return;
     const limit = pollingAttemptLimit();
 
-    const exits = new Map<number, N8nItem[][]>();
-    const completed: N8nItem[][] = [];
-    for (const initial of initialBatches) {
+    const { byPort: exits, all: completed } = this.collectPriorBatches(plan.decision, preserveOutputs);
+    for (const [inputIndex, initial] of initialBatches.entries()) {
       let pending = initial;
       let attempt = 0;
       const assertCanRetry = () => {
@@ -224,6 +226,7 @@ export class WorkflowContext {
           if (!exits.has(port)) exits.set(port, []);
           exits.get(port)!.push(items);
           completed.push(items);
+          onExit?.(port, inputIndex, attempt);
         }
         pending = this.getNodeOutput(plan.backEdge.source, plan.backEdge.output) ?? [];
       }
@@ -235,8 +238,18 @@ export class WorkflowContext {
     plan: PollingDispatchPlan,
     initialBatches: N8nItem[][],
     steps: Array<[string, (items: N8nItem[]) => Promise<void>]>,
+    preserveOutputs = false,
   ): Promise<void> {
-    const byTarget = new Map<string, N8nItem[][]>();
+    if (preserveOutputs && !initialBatches.some(batch => batch.length)) return;
+    const priorTargets = preserveOutputs ? this.pollingExitBatches.get(plan.entry) : undefined;
+    const byTarget = priorTargets ?? new Map<string, N8nItem[][]>();
+    const exits = new Map<string, Map<number, N8nItem[][]>>();
+    if (preserveOutputs) {
+      for (const [name] of plan.boundaryRoutes) {
+        const { byPort } = this.collectPriorBatches(name, true);
+        if (byPort.size) exits.set(name, byPort);
+      }
+    }
     this.pollingExitBatches.set(plan.entry, byTarget);
     for (const [name] of steps) {
       this.clearNodeOutput(name);
@@ -247,7 +260,6 @@ export class WorkflowContext {
     const handlers = new Map(steps);
     const routes = new Map(plan.routes);
     const boundaryRoutes = new Map(plan.boundaryRoutes);
-    const exits = new Map<string, Map<number, N8nItem[][]>>();
 
     for (const initial of initialBatches) {
       if (!initial.length) continue;
@@ -293,6 +305,20 @@ export class WorkflowContext {
     return this.pollingExitBatches.get(entry)?.get(target) ?? [];
   }
 
+  private collectPriorBatches(node: string, preserve: boolean) {
+    const byPort = new Map<number, N8nItem[][]>();
+    const all: N8nItem[][] = [];
+    if (preserve) {
+      for (const port of this.getActiveOutputIndexes(node)) {
+        const batches = this.getNodeOutputBatches(node, port).filter(batch => batch.length > 0);
+        if (batches.length) byPort.set(port, batches);
+      }
+      const items = this.nodeOutputs.get(node);
+      if (items?.length) all.push(items);
+    }
+    return { byPort, all };
+  }
+
   private clearNodeOutput(nodeName: string): void {
     this.nodeOutputs.delete(nodeName);
     this.outputPorts.delete(nodeName);
@@ -311,6 +337,10 @@ export class WorkflowContext {
       this.activeBranches.set(nodeName, new Set());
     }
     this.activeBranches.get(nodeName)!.add(outputIndex);
+  }
+
+  public getActiveOutputIndexes(nodeName: string): Iterable<number> {
+    return this.activeBranches.get(nodeName) ?? [];
   }
 
   public isBranchActive(nodeName: string, outputIndex: number): boolean {

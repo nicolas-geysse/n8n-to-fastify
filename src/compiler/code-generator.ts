@@ -5,6 +5,7 @@ import { mapCommunityNode, selectCommunityAdapters, type CommunityAdapter } from
 import { emitMultiReturnPollingLoop, emitPollingLoop } from './polling-code';
 import { getDisabledNodeMode } from './disabled-node';
 import { isPositionMerge } from './mappers/position-merge';
+import { planAppendBatches } from './append-batches';
 import { collectLegacyNodePorts, isCodeNode, usesCodeItemMatching, usesCodeNodeLookups, usesLegacyNodeReferences } from './mappers/code-context';
 import { isRawEditFields, usesRawLegacyNodeReferences } from './mappers/raw-edit-fields';
 import { rabbitMqPublisherType } from './mappers/rabbitmq';
@@ -114,10 +115,15 @@ export class CodeGenerator {
       ? `import { createResponseTimeout } from '${runtimePrefix}/http-request';\n`
       : '';
 
+    const appendPlan = planAppendBatches(wf);
+    const appendImport = appendPlan.merges.size
+      ? `import { AppendBatches } from '${runtimePrefix}/append-batches';\n`
+      : '';
+
     const imports = `${codeHttpRequestImport}import { WorkflowContext } from '${runtimePrefix}/workflow-context';
 import { n8n, N8nItem } from '${runtimePrefix}/n8n-helper';
 ${communityImports}import { executeSubworkflow, registerWorkflow } from '${runtimePrefix}/workflow-registry';
-${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
+${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
 ${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}
 ${retryImport}const DateTime = {
   now: () => ({
@@ -131,12 +137,13 @@ ${retryImport}const DateTime = {
     if (wf.useCanvasOrder) declCode += '  let workflowItems = inputItems;\n';
     let bodyCode = '  ctx.setNodeOutput("__initial__", inputItems);\n';
 
-    const emitNodeBlock = (node: N8nNode, condition: string, code: string) => {
+    if (appendPlan.merges.size) bodyCode += `  const appendBatches = new AppendBatches(ctx, new Map<string, string[]>(${JSON.stringify(appendPlan.parents)}));\n`;
+    const emitNodeBlock = (node: N8nNode, condition: string, code: string, traceInactive = true) => {
       // Record the result in this invocation, even when the execution context is shared.
       if (wf.useCanvasOrder && (node.type !== stopAndErrorType || node.disabled)) {
         code += `\nworkflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
       }
-      return this.generateNodeBlock(wf.id, node, condition, code);
+      return this.generateNodeBlock(wf.id, node, condition, code, traceInactive);
     };
 
     const nodeVarMap = new Map<string, string>();
@@ -155,7 +162,7 @@ ${retryImport}const DateTime = {
     const loopsByMember = new Map(loops.flatMap(loop => loop.nodes.map(name => [name, loop] as const)));
     const terminalNames = new Set(loops.flatMap(loop => 'terminalExits' in loop ? loop.terminalExits.map(exit => exit.target) : []));
     let needsNodeParameters = false;
-    const mapNode = (node: N8nNode, previousVariableName: string) => {
+    const mapNode = (node: N8nNode, previousVariableName: string, positionMergeRuns?: string) => {
       const varName = nodeVarMap.get(node.name)!;
       if (disabledModes.get(node) === 'passthrough') return `
     ${varName} = ${previousVariableName} || [];
@@ -172,6 +179,7 @@ ${retryImport}const DateTime = {
         workflowName: wf.name,
         variableName: varName,
         previousVariableName,
+        positionMergeRuns,
         legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined,
       });
     };
@@ -194,6 +202,8 @@ ${retryImport}const DateTime = {
       bodyCode += emitNodeBlock(node, condition, nodeCode);
     });
 
+    if (appendPlan.merges.size) bodyCode += '  await appendBatches.runPhases(async (initialAppendPass) => {\n';
+    const phasedNodes: N8nNode[] = [];
     nonTriggers.forEach((node) => {
       const varName = nodeVarMap.get(node.name)!;
       declCode += `  let ${varName}: any = inputItems;\n`;
@@ -201,15 +211,16 @@ ${retryImport}const DateTime = {
       const loop = loopsByMember.get(node.name);
       if (loop) {
         if (node.name === loop.entry) {
+          const trackedEdges = appendPlan.merges.size ? appendPlan.orderedEdges : undefined;
           bodyCode += 'routes' in loop
-            ? emitMultiReturnPollingLoop(loop, nodesByName, mapNode, emitNodeBlock)
-            : emitPollingLoop(loop, nodesByName, mapNode, emitNodeBlock);
+            ? emitMultiReturnPollingLoop(loop, nodesByName, mapNode, emitNodeBlock, trackedEdges)
+            : emitPollingLoop(loop, nodesByName, mapNode, emitNodeBlock, trackedEdges);
         }
         return;
       }
       if (terminalNames.has(node.name)) return;
 
-      let branchCheckStr = 'true';
+      let branchCheckStr = appendPlan.merges.size ? 'initialAppendPass' : 'true';
       const incoming = node.incomingConnections ?? [];
       // Registered adapters receive connected batches even when their type contains "merge".
       const runPerIncomingBatch = incoming.length > 0 &&
@@ -222,9 +233,34 @@ ${retryImport}const DateTime = {
         branchCheckStr = `(${branchChecks.join(' || ')})`;
       }
 
+      const isAppend = appendPlan.merges.has(node.name);
+      const tracksBatches = appendPlan.tracked.has(node.name) && incoming.length > 0;
+      const nodeName = JSON.stringify(node.name);
       const prevExpr = runPerIncomingBatch ? 'incomingItems' : 'inputItems';
-      let nodeCode = mapNode(node, prevExpr);
-      if (runPerIncomingBatch) {
+      let nodeCode: string;
+      if (isAppend) {
+        const batches = `${varName}_batches`;
+        bodyCode += `  const ${batches} = appendBatches.append(${nodeName},
+    ${JSON.stringify(appendPlan.orderedEdges(node))}
+  );\n`;
+        branchCheckStr = `${batches}.length > 0`;
+        nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
+  ${varName} = incomingItems;
+  item = ${varName}[0] || { json: {} };
+  ctx.setNodeOutput(${nodeName}, ${varName});
+});`;
+      } else if (tracksBatches && runPerIncomingBatch && !incoming.some(connection => {
+        const region = loopsByMember.get(connection.sourceNode);
+        return region && 'routes' in region;
+      })) {
+        const edges = JSON.stringify(appendPlan.orderedEdges(node));
+        const batches = `${varName}_batches`;
+        bodyCode += `  const ${batches} = appendBatches.inputs(${nodeName}, ${edges}, ${batchLookup === 'getItemMatchingBatches'});\n`;
+        branchCheckStr = `${batches}.length > 0`;
+        nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
+${mapNode(node, prevExpr).trim()}
+});`;
+      } else if (runPerIncomingBatch) {
         const emittedRegions = new Set<string>();
         const inputBatches = incoming.flatMap(conn => {
           const region = loopsByMember.get(conn.sourceNode);
@@ -235,10 +271,33 @@ ${retryImport}const DateTime = {
           emittedRegions.add(region.entry);
           return [`ctx.getPollingExitBatches(${JSON.stringify(region.entry)}, ${JSON.stringify(node.name)})`];
         });
-        // Keep the mapper body's original indentation, including multiline literals.
-        nodeCode = `await ctx.runNodeBatches(${JSON.stringify(node.name)}, [${inputBatches.join(', ')}].flat(), async (incomingItems) => {
-${nodeCode.trim()}
+        const mapper = mapNode(node, prevExpr).trim();
+        if (tracksBatches) {
+          const batches = `${varName}_batches`;
+          bodyCode += `  const ${batches} = appendBatches.inputsFromGroups(${nodeName}, [${inputBatches.join(', ')}], ${wf.orderedNodes.indexOf(node)});\n`;
+          branchCheckStr = `${batches}.length > 0`;
+          nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
+${mapper}
 });`;
+        } else {
+          nodeCode = `await ctx.runNodeBatches(${nodeName}, [${inputBatches.join(', ')}].flat(), async (incomingItems) => {
+${mapper}
+});`;
+        }
+      } else {
+        const edges = tracksBatches ? JSON.stringify(appendPlan.orderedEdges(node)) : undefined;
+        if (edges && isPositionMerge(node)) {
+          const runs = `${varName}_runs`;
+          bodyCode += `  const ${runs} = appendBatches.mergeInputs(${nodeName}, ${edges});\n`;
+          branchCheckStr = `${runs}.length > 0`;
+          nodeCode = mapNode(node, prevExpr, runs);
+        } else {
+          nodeCode = mapNode(node, prevExpr);
+          if (edges) {
+            branchCheckStr = `appendBatches.hasNewInputs(${nodeName}, ${edges})`;
+            nodeCode += `\nappendBatches.recordMergedOutput(${nodeName}, ${edges});`;
+          }
+        }
       }
 
       const ancestorTriggers = node.ancestorTriggers ?? [];
@@ -250,8 +309,18 @@ ${nodeCode.trim()}
       } else if (hasEventTrigger) {
         branchCheckStr = `entryNode === undefined && ${branchCheckStr}`;
       }
-      bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode);
+      bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode, !appendPlan.merges.size);
+      if (appendPlan.merges.size) phasedNodes.push(node);
     });
+
+    if (appendPlan.merges.size) {
+      bodyCode += '  });\n';
+      for (const node of phasedNodes) {
+        const name = JSON.stringify(node.name);
+        const traceArgs = [wf.id, node.id || node.name, node.name].map(value => JSON.stringify(value)).join(', ');
+        bodyCode += `  if (!ctx.hasExecutedNode(${name})) ctx.skipNodeTrace(${traceArgs});\n`;
+      }
+    }
 
     const inactiveNodes = new Set<string>();
     for (const node of wf.orderedNodes) {
@@ -308,6 +377,7 @@ registerWorkflow(${JSON.stringify(keys)}, ${functionName});
     node: N8nNode,
     condition: string,
     nodeCode: string,
+    emitSkipTrace = true,
   ): string {
     const traceArgs = [workflowId, node.id || node.name, node.name].map(value => JSON.stringify(value)).join(', ');
     // Prefix the block without changing whitespace inside multiline JavaScript literals.
@@ -321,9 +391,9 @@ registerWorkflow(${JSON.stringify(keys)}, ${functionName});
       throw error;
     }
     finishTrace?.('completed');
-  } else {
+  }${emitSkipTrace ? ` else {
     ctx.skipNodeTrace(${traceArgs});
-  }
+  }` : ''}
 `;
   }
 }

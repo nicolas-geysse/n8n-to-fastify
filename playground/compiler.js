@@ -403,7 +403,7 @@
       const schedule = pollingLoops.length ? projectPollingSchedule(nodes, connections, pollingLoops) : { nodes, connections };
       const entryGroups = new Map(pollingLoops.map((loop) => [loop.entry, loop.nodes]));
       const nodeByName = new Map(nodes.map((node) => [node.name, node]));
-      const orderedNodes = this.topologicalSort(schedule.nodes, schedule.connections, useCanvasOrder).flatMap((node) => entryGroups.get(node.name)?.map((name) => nodeByName.get(name)) ?? [node]);
+      const orderedNodes = this.topologicalSort(schedule.nodes, schedule.connections, useCanvasOrder).flatMap((node) => entryGroups.get(node.name)?.map((name2) => nodeByName.get(name2)) ?? [node]);
       return {
         id,
         name,
@@ -414,7 +414,8 @@
         orderedNodes,
         triggers,
         useCanvasOrder,
-        pollingLoops
+        pollingLoops,
+        executionOrder: json.settings?.executionOrder
       };
     }
     static topologicalSort(nodes, connections, useCanvasOrder) {
@@ -1034,22 +1035,30 @@
       throw new Error(`Node ${JSON.stringify(ctx.node.name)}: ${issue}`);
     const params = ctx.node.parameters;
     const portCount = params.numberInputs ?? 2;
-    const sources = Array.from({ length: portCount }, () => []);
-    for (const { sourceNode, outputIndex, inputIndex = 0 } of ctx.node.incomingConnections ?? []) {
-      sources[inputIndex].push(`ctx.getNodeOutput(${JSON.stringify(sourceNode)}, ${outputIndex}) || []`);
-    }
-    const inputs = sources.map((port) => `[${port.join(", ")}].flat()`);
     const options = params.options ?? {};
     const includeUnpaired = ExpressionParser.parse(options.includeUnpaired ?? false);
-    return `
-    {
-      const inputs: N8nItem[][] = [${inputs.join(", ")}];
+    const nodeName = JSON.stringify(ctx.node.name);
+    const merge = `
       const merged = ((item: N8nItem) => mergeByPosition(
         inputs, Boolean(${includeUnpaired}), ${JSON.stringify(options.clashHandling?.values ?? {})},
       ))(inputs[0][0] || { json: {} });
       ${ctx.variableName} = merged;
       item = merged[0] || { json: {} };
-      ctx.setNodeOutputs(${JSON.stringify(ctx.node.name)}, [[0, merged]], merged);
+      ctx.setNodeOutputs(${nodeName}, [[0, merged]], merged);`;
+    if (ctx.positionMergeRuns) {
+      return `
+    await appendBatches.runMerge(${nodeName}, ${ctx.positionMergeRuns}, async (received) => {
+      const inputs = Array.from({ length: ${portCount} }, (_, port) => received[port] ?? []);${merge}
+    });`;
+    }
+    const sources = Array.from({ length: portCount }, () => []);
+    for (const { sourceNode, outputIndex, inputIndex = 0 } of ctx.node.incomingConnections ?? []) {
+      sources[inputIndex].push(`ctx.getNodeOutput(${JSON.stringify(sourceNode)}, ${outputIndex}) || []`);
+    }
+    const inputs = sources.map((port) => `[${port.join(", ")}].flat()`);
+    return `
+    {
+      const inputs: N8nItem[][] = [${inputs.join(", ")}];${merge}
     }`;
   }
 
@@ -2175,10 +2184,10 @@ ${legacyItemsBinding}      const result = await (async function (this: { helpers
       maxTries: node.maxTries,
       waitBetweenTries: node.waitBetweenTries
     });
-    const entries = adapter.parameters.filter((name) => Object.hasOwn(node.parameters ?? {}, name)).map((name) => {
-      const value = node.parameters[name];
+    const entries = adapter.parameters.filter((name2) => Object.hasOwn(node.parameters ?? {}, name2)).map((name2) => {
+      const value = node.parameters[name2];
       const expression = value === null ? "null" : ExpressionParser.parse(value, "adapterItems[0]", "adapterItems");
-      return `[${JSON.stringify(name)}]: ${expression}`;
+      return `[${JSON.stringify(name2)}]: ${expression}`;
     });
     const name = JSON.stringify(node.name);
     const run = `{ node: ${metadata}, items: adapterItems, parameters }`;
@@ -2199,11 +2208,12 @@ ${legacyItemsBinding}      const result = await (async function (this: { helpers
   }
 
   // src/compiler/polling-code.ts
-  function emitMultiReturnPollingLoop(loop, nodes, mapNode, wrapNode) {
+  function emitMultiReturnPollingLoop(loop, nodes, mapNode, wrapNode, trackedEdges) {
     const { nodes: members, ...plan } = loop;
     const entry = nodes.get(plan.entry);
     const initial = entry.incomingConnections.find((connection) => !members.includes(connection.sourceNode));
-    const inputBatches = `ctx.getNodeOutputBatches(${JSON.stringify(initial.sourceNode)}, ${initial.outputIndex})`;
+    const trackedEntry = trackedEdges?.(entry).find((edge) => edge.source === initial.sourceNode && edge.output === initial.outputIndex);
+    const inputBatches = trackedEntry ? `appendBatches.inputs(${JSON.stringify(plan.entry)}, ${JSON.stringify([trackedEntry])}).map(batch => batch.items)` : `ctx.getNodeOutputBatches(${JSON.stringify(initial.sourceNode)}, ${initial.outputIndex})`;
     const steps = members.map((name) => {
       const node = nodes.get(name);
       const code = wrapNode(node, "true", mapNode(node, "pollingItems"));
@@ -2213,14 +2223,18 @@ ${code}    }]`;
     return `  await ctx.runMultiReturnPollingLoop(${JSON.stringify(plan)}, ${inputBatches}, [
 ${steps.join(`,
 `)}
-  ]);
+  ]${trackedEntry ? ", true" : ""});
 `;
   }
-  function emitPollingLoop(loop, nodes, mapNode, wrapNode) {
+  function emitPollingLoop(loop, nodes, mapNode, wrapNode, trackedEdges) {
     const { entry, terminalExits, repeatPort, ...runtimePlan } = loop;
     const entryNode = nodes.get(entry);
     const initial = entryNode.incomingConnections.find((connection) => !loop.nodes.includes(connection.sourceNode));
-    const inputBatches = "ctx.getNodeOutputBatches(" + JSON.stringify(initial.sourceNode) + ", " + initial.outputIndex + ")";
+    const trackedEntry = trackedEdges?.(entryNode).find((edge) => edge.source === initial.sourceNode && edge.output === initial.outputIndex);
+    const retryTarget = loop.nodes[(loop.nodes.indexOf(loop.decision) + 1) % loop.nodes.length];
+    const trackedRetry = trackedEdges?.(nodes.get(retryTarget)).find((edge) => edge.source === loop.decision && edge.output === repeatPort);
+    const runner = trackedEntry ? "appendBatches.runPollingLoop" : "ctx.runPollingLoop";
+    const inputArgs = trackedEntry ? `${JSON.stringify(trackedEntry)}, ${trackedRetry.priority}` : "ctx.getNodeOutputBatches(" + JSON.stringify(initial.sourceNode) + ", " + initial.outputIndex + ")";
     let body = "";
     for (const [index, name] of loop.nodes.entries()) {
       const node = nodes.get(name);
@@ -2245,7 +2259,7 @@ ${steps.join(`,
       body += "    if (ctx.getNodeOutput(" + JSON.stringify(name) + ", " + repeatPort + `)?.length) assertCanRetry();
 `;
     }
-    return "  await ctx.runPollingLoop(" + JSON.stringify(runtimePlan) + ", " + inputBatches + `, async (pollingItems, assertCanRetry) => {
+    return "  await " + runner + "(" + JSON.stringify(runtimePlan) + ", " + inputArgs + `, async (pollingItems, assertCanRetry) => {
 ` + body + `  });
 `;
   }
@@ -2264,8 +2278,8 @@ ${steps.join(`,
       }
     }
     let hasIncoming = false;
-    for (const outputs of Object.values(workflow.connections)) {
-      for (const [type, ports] of Object.entries(outputs)) {
+    for (const outputs2 of Object.values(workflow.connections)) {
+      for (const [type, ports] of Object.entries(outputs2)) {
         for (const targets of ports) {
           for (const target of targets ?? []) {
             if (target?.node !== node.name)
@@ -2278,6 +2292,75 @@ ${steps.join(`,
       }
     }
     return hasIncoming ? "passthrough" : "skip";
+  }
+
+  // src/compiler/append-batches.ts
+  function planAppendBatches(workflow) {
+    const merges = new Set(workflow.executionOrder === "v1" ? workflow.nodes.filter((node) => node.type === "n8n-nodes-base.merge" && !node.disabled && (node.parameters?.mode ?? "append") === "append" && node.incomingConnections?.length).map((node) => node.name) : []);
+    const nodes = new Map(workflow.nodes.map((node) => [node.name, node]));
+    const tracked = new Set(merges.size ? nodes.keys() : []);
+    const waiting = new Set(merges.size ? [
+      ...merges,
+      ...workflow.nodes.filter((node) => !node.disabled && isPositionMerge(node)).map((node) => node.name)
+    ] : []);
+    const parents = [...waiting].map((name) => {
+      const ancestors = new Set([name]);
+      const visit = (node) => {
+        for (const edge of nodes.get(node)?.incomingConnections ?? []) {
+          if (!ancestors.has(edge.sourceNode)) {
+            ancestors.add(edge.sourceNode);
+            visit(edge.sourceNode);
+          }
+        }
+      };
+      visit(name);
+      ancestors.delete(name);
+      return [name, [...ancestors].filter((parent) => waiting.has(parent))];
+    });
+    const edges = new Map;
+    for (const [fallback, source] of workflow.orderedNodes.entries()) {
+      if (!tracked.has(source.name))
+        continue;
+      const outputs = workflow.connections[source.name]?.main;
+      if (!Array.isArray(outputs))
+        continue;
+      const outgoing = [];
+      for (const [output, targets] of outputs.entries()) {
+        if (!Array.isArray(targets))
+          continue;
+        for (const connection of targets) {
+          const target = nodes.get(connection?.node);
+          if (target)
+            outgoing.push({ target, output, input: connection.index ?? 0 });
+        }
+      }
+      outgoing.sort((a, b) => {
+        const [ax, ay] = a.target.position ?? [0, 0];
+        const [bx, by] = b.target.position ?? [0, 0];
+        return by - ay || (ax > bx ? -1 : 0);
+      });
+      for (const [index, edge] of outgoing.entries()) {
+        if (!tracked.has(edge.target.name))
+          continue;
+        const incoming = edges.get(edge.target.name) ?? [];
+        incoming.push({
+          source: source.name,
+          output: edge.output,
+          input: edge.input,
+          priority: outgoing.length - 1 - index,
+          fallback
+        });
+        edges.set(edge.target.name, incoming);
+      }
+    }
+    const orderedEdges = (node) => {
+      const remaining = [...edges.get(node.name) ?? []];
+      return (node.incomingConnections ?? []).map(({ sourceNode, outputIndex, inputIndex = 0 }) => {
+        const index = remaining.findIndex((edge) => edge.source === sourceNode && edge.output === outputIndex && edge.input === inputIndex);
+        return index < 0 ? undefined : remaining.splice(index, 1)[0];
+      }).filter((edge) => edge !== undefined);
+    };
+    return { merges, tracked, orderedEdges, parents };
   }
 
   // src/compiler/mappers/linked-llm.ts
@@ -2463,10 +2546,13 @@ ${steps.join(`,
 ` : "";
       const httpTimeoutImport = wf.nodes.some((node) => node.type.includes("httpRequest")) ? `import { createResponseTimeout } from '${runtimePrefix}/http-request';
 ` : "";
+      const appendPlan = planAppendBatches(wf);
+      const appendImport = appendPlan.merges.size ? `import { AppendBatches } from '${runtimePrefix}/append-batches';
+` : "";
       const imports = `${codeHttpRequestImport}import { WorkflowContext } from '${runtimePrefix}/workflow-context';
 import { n8n, N8nItem } from '${runtimePrefix}/n8n-helper';
 ${communityImports}import { executeSubworkflow, registerWorkflow } from '${runtimePrefix}/workflow-registry';
-${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
+${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
 ${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}
 ${retryImport}const DateTime = {
   now: () => ({
@@ -2482,12 +2568,15 @@ ${retryImport}const DateTime = {
 `;
       let bodyCode = `  ctx.setNodeOutput("__initial__", inputItems);
 `;
-      const emitNodeBlock = (node, condition, code) => {
+      if (appendPlan.merges.size)
+        bodyCode += `  const appendBatches = new AppendBatches(ctx, new Map<string, string[]>(${JSON.stringify(appendPlan.parents)}));
+`;
+      const emitNodeBlock = (node, condition, code, traceInactive = true) => {
         if (wf.useCanvasOrder && (node.type !== stopAndErrorType || node.disabled)) {
           code += `
 workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
         }
-        return this.generateNodeBlock(wf.id, node, condition, code);
+        return this.generateNodeBlock(wf.id, node, condition, code, traceInactive);
       };
       const nodeVarMap = new Map;
       wf.orderedNodes.forEach((node, index) => {
@@ -2502,7 +2591,7 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
       const loopsByMember = new Map(loops.flatMap((loop) => loop.nodes.map((name) => [name, loop])));
       const terminalNames = new Set(loops.flatMap((loop) => ("terminalExits" in loop) ? loop.terminalExits.map((exit) => exit.target) : []));
       let needsNodeParameters = false;
-      const mapNode = (node, previousVariableName) => {
+      const mapNode = (node, previousVariableName, positionMergeRuns) => {
         const varName = nodeVarMap.get(node.name);
         if (disabledModes.get(node) === "passthrough")
           return `
@@ -2521,6 +2610,7 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
           workflowName: wf.name,
           variableName: varName,
           previousVariableName,
+          positionMergeRuns,
           legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined
         });
       };
@@ -2545,6 +2635,10 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
 ctx.setNodeOutput(${nodeName}, inputItems);`;
         bodyCode += emitNodeBlock(node, condition, nodeCode);
       });
+      if (appendPlan.merges.size)
+        bodyCode += `  await appendBatches.runPhases(async (initialAppendPass) => {
+`;
+      const phasedNodes = [];
       nonTriggers.forEach((node) => {
         const varName = nodeVarMap.get(node.name);
         declCode += `  let ${varName}: any = inputItems;
@@ -2552,22 +2646,50 @@ ctx.setNodeOutput(${nodeName}, inputItems);`;
         const loop = loopsByMember.get(node.name);
         if (loop) {
           if (node.name === loop.entry) {
-            bodyCode += "routes" in loop ? emitMultiReturnPollingLoop(loop, nodesByName, mapNode, emitNodeBlock) : emitPollingLoop(loop, nodesByName, mapNode, emitNodeBlock);
+            const trackedEdges = appendPlan.merges.size ? appendPlan.orderedEdges : undefined;
+            bodyCode += "routes" in loop ? emitMultiReturnPollingLoop(loop, nodesByName, mapNode, emitNodeBlock, trackedEdges) : emitPollingLoop(loop, nodesByName, mapNode, emitNodeBlock, trackedEdges);
           }
           return;
         }
         if (terminalNames.has(node.name))
           return;
-        let branchCheckStr = "true";
+        let branchCheckStr = appendPlan.merges.size ? "initialAppendPass" : "true";
         const incoming = node.incomingConnections ?? [];
         const runPerIncomingBatch = incoming.length > 0 && (disabledModes.get(node) === "passthrough" || communityNodes.has(node) || !node.type.includes("merge"));
         if (incoming.length > 0) {
           const branchChecks = incoming.map((conn) => `ctx.isBranchActive(${JSON.stringify(conn.sourceNode)}, ${conn.outputIndex})`);
           branchCheckStr = `(${branchChecks.join(" || ")})`;
         }
+        const isAppend = appendPlan.merges.has(node.name);
+        const tracksBatches = appendPlan.tracked.has(node.name) && incoming.length > 0;
+        const nodeName = JSON.stringify(node.name);
         const prevExpr = runPerIncomingBatch ? "incomingItems" : "inputItems";
-        let nodeCode = mapNode(node, prevExpr);
-        if (runPerIncomingBatch) {
+        let nodeCode;
+        if (isAppend) {
+          const batches = `${varName}_batches`;
+          bodyCode += `  const ${batches} = appendBatches.append(${nodeName},
+    ${JSON.stringify(appendPlan.orderedEdges(node))}
+  );
+`;
+          branchCheckStr = `${batches}.length > 0`;
+          nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
+  ${varName} = incomingItems;
+  item = ${varName}[0] || { json: {} };
+  ctx.setNodeOutput(${nodeName}, ${varName});
+});`;
+        } else if (tracksBatches && runPerIncomingBatch && !incoming.some((connection) => {
+          const region = loopsByMember.get(connection.sourceNode);
+          return region && "routes" in region;
+        })) {
+          const edges = JSON.stringify(appendPlan.orderedEdges(node));
+          const batches = `${varName}_batches`;
+          bodyCode += `  const ${batches} = appendBatches.inputs(${nodeName}, ${edges}, ${batchLookup === "getItemMatchingBatches"});
+`;
+          branchCheckStr = `${batches}.length > 0`;
+          nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
+${mapNode(node, prevExpr).trim()}
+});`;
+        } else if (runPerIncomingBatch) {
           const emittedRegions = new Set;
           const inputBatches = incoming.flatMap((conn) => {
             const region = loopsByMember.get(conn.sourceNode);
@@ -2579,9 +2701,36 @@ ctx.setNodeOutput(${nodeName}, inputItems);`;
             emittedRegions.add(region.entry);
             return [`ctx.getPollingExitBatches(${JSON.stringify(region.entry)}, ${JSON.stringify(node.name)})`];
           });
-          nodeCode = `await ctx.runNodeBatches(${JSON.stringify(node.name)}, [${inputBatches.join(", ")}].flat(), async (incomingItems) => {
-${nodeCode.trim()}
+          const mapper = mapNode(node, prevExpr).trim();
+          if (tracksBatches) {
+            const batches = `${varName}_batches`;
+            bodyCode += `  const ${batches} = appendBatches.inputsFromGroups(${nodeName}, [${inputBatches.join(", ")}], ${wf.orderedNodes.indexOf(node)});
+`;
+            branchCheckStr = `${batches}.length > 0`;
+            nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
+${mapper}
 });`;
+          } else {
+            nodeCode = `await ctx.runNodeBatches(${nodeName}, [${inputBatches.join(", ")}].flat(), async (incomingItems) => {
+${mapper}
+});`;
+          }
+        } else {
+          const edges = tracksBatches ? JSON.stringify(appendPlan.orderedEdges(node)) : undefined;
+          if (edges && isPositionMerge(node)) {
+            const runs = `${varName}_runs`;
+            bodyCode += `  const ${runs} = appendBatches.mergeInputs(${nodeName}, ${edges});
+`;
+            branchCheckStr = `${runs}.length > 0`;
+            nodeCode = mapNode(node, prevExpr, runs);
+          } else {
+            nodeCode = mapNode(node, prevExpr);
+            if (edges) {
+              branchCheckStr = `appendBatches.hasNewInputs(${nodeName}, ${edges})`;
+              nodeCode += `
+appendBatches.recordMergedOutput(${nodeName}, ${edges});`;
+            }
+          }
         }
         const ancestorTriggers = node.ancestorTriggers ?? [];
         if (ancestorTriggers.length > 0) {
@@ -2590,8 +2739,20 @@ ${nodeCode.trim()}
         } else if (hasEventTrigger) {
           branchCheckStr = `entryNode === undefined && ${branchCheckStr}`;
         }
-        bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode);
+        bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode, !appendPlan.merges.size);
+        if (appendPlan.merges.size)
+          phasedNodes.push(node);
       });
+      if (appendPlan.merges.size) {
+        bodyCode += `  });
+`;
+        for (const node of phasedNodes) {
+          const name = JSON.stringify(node.name);
+          const traceArgs = [wf.id, node.id || node.name, node.name].map((value) => JSON.stringify(value)).join(", ");
+          bodyCode += `  if (!ctx.hasExecutedNode(${name})) ctx.skipNodeTrace(${traceArgs});
+`;
+        }
+      }
       const inactiveNodes = new Set;
       for (const node of wf.orderedNodes) {
         const incoming = node.incomingConnections ?? [];
@@ -2628,7 +2789,7 @@ ${bodyCode}
 registerWorkflow(${JSON.stringify(keys)}, ${functionName});
 `;
     }
-    static generateNodeBlock(workflowId, node, condition, nodeCode) {
+    static generateNodeBlock(workflowId, node, condition, nodeCode, emitSkipTrace = true) {
       const traceArgs = [workflowId, node.id || node.name, node.name].map((value) => JSON.stringify(value)).join(", ");
       const body = nodeCode.trim();
       return `  if (${condition}) {
@@ -2640,9 +2801,9 @@ registerWorkflow(${JSON.stringify(keys)}, ${functionName});
       throw error;
     }
     finishTrace?.('completed');
-  } else {
+  }${emitSkipTrace ? ` else {
     ctx.skipNodeTrace(${traceArgs});
-  }
+  }` : ""}
 `;
     }
   }
