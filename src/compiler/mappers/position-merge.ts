@@ -36,9 +36,9 @@ export function mapPositionMerge(ctx: NodeMapperContext): string {
       item = merged[0] || { json: {} };
       ctx.setNodeOutputs(${nodeName}, [[0, merged]], merged);`;
 
-  if (ctx.positionMergeEdges) {
+  if (ctx.positionMergeRuns) {
     return `
-    await appendBatches.runMerge(${nodeName}, ${JSON.stringify(ctx.positionMergeEdges)}, async (received) => {
+    await appendBatches.runMerge(${nodeName}, ${ctx.positionMergeRuns}, async (received) => {
       const inputs = Array.from({ length: ${portCount} }, (_, port) => received[port] ?? []);${merge}
     });`;
   }

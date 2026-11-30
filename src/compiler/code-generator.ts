@@ -1,4 +1,3 @@
-import type { BatchEdge } from '../runtime/append-batches';
 import { usesNodeRetry } from './mappers/node-retry';
 import { N8nNode, ParsedWorkflow } from './parser';
 import { postgresTriggerType } from './postgres-trigger';
@@ -140,7 +139,7 @@ const DateTime = {
     let declCode = '  let item: N8nItem = inputItems[0] || { json: {} };\n';
     let bodyCode = '  ctx.setNodeOutput("__initial__", inputItems);\n';
 
-    if (appendPlan.merges.size) bodyCode += '  const appendBatches = new AppendBatches(ctx);\n';
+    if (appendPlan.merges.size) bodyCode += `  const appendBatches = new AppendBatches(ctx, new Map<string, string[]>(${JSON.stringify(appendPlan.parents)}));\n`;
 
     const nodeVarMap = new Map<string, string>();
     wf.orderedNodes.forEach((node, index) => {
@@ -157,7 +156,7 @@ const DateTime = {
     const loops = wf.pollingLoops ?? [];
     const loopsByMember = new Map(loops.flatMap(loop => loop.nodes.map(name => [name, loop] as const)));
     const terminalNames = new Set(loops.flatMap(loop => loop.terminalExits.map(exit => exit.target)));
-    const mapNode = (node: N8nNode, previousVariableName: string, positionMergeEdges?: BatchEdge[]) => {
+    const mapNode = (node: N8nNode, previousVariableName: string, positionMergeRuns?: string) => {
       const varName = nodeVarMap.get(node.name)!;
       return disabledModes.get(node) === 'passthrough'
         ? `
@@ -169,7 +168,7 @@ const DateTime = {
             workflowName: wf.name,
             variableName: varName,
             previousVariableName,
-            positionMergeEdges,
+            positionMergeRuns,
             legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined,
           });
     };
@@ -192,6 +191,8 @@ const DateTime = {
       bodyCode += this.generateNodeBlock(wf.id, node, condition, nodeCode);
     });
 
+    if (appendPlan.merges.size) bodyCode += '  await appendBatches.runPhases(async (initialAppendPass) => {\n';
+    const phasedNodes: N8nNode[] = [];
     nonTriggers.forEach((node) => {
       const varName = nodeVarMap.get(node.name)!;
       declCode += `  let ${varName}: any = inputItems;\n`;
@@ -208,7 +209,7 @@ const DateTime = {
       }
       if (terminalNames.has(node.name)) return;
 
-      let branchCheckStr = 'true';
+      let branchCheckStr = appendPlan.merges.size ? 'initialAppendPass' : 'true';
       const incoming = node.incomingConnections ?? [];
       const runPerIncomingBatch = incoming.length > 0 &&
         (disabledModes.get(node) === 'passthrough' || !node.type.includes('merge'));
@@ -227,7 +228,7 @@ const DateTime = {
       let nodeCode: string;
       if (isAppend) {
         const batches = `${varName}_batches`;
-        bodyCode += `  const ${batches} = appendBatches.append(
+        bodyCode += `  const ${batches} = appendBatches.append(${nodeName},
     ${JSON.stringify(appendPlan.orderedEdges(node))}
   );\n`;
         branchCheckStr = `${batches}.length > 0`;
@@ -238,7 +239,10 @@ const DateTime = {
 });`;
       } else if (tracksBatches && runPerIncomingBatch) {
         const edges = JSON.stringify(appendPlan.orderedEdges(node));
-        nodeCode = `await appendBatches.run(${nodeName}, appendBatches.inputs(${edges}), async (incomingItems) => {
+        const batches = `${varName}_batches`;
+        bodyCode += `  const ${batches} = appendBatches.inputs(${nodeName}, ${edges});\n`;
+        branchCheckStr = `${batches}.length > 0`;
+        nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
 ${mapNode(node, prevExpr).trim()}
 });`;
       } else if (runPerIncomingBatch) {
@@ -250,11 +254,18 @@ ${mapNode(node, prevExpr).trim()}
 ${mapNode(node, prevExpr).trim()}
 });`;
       } else {
-        const edges = tracksBatches ? appendPlan.orderedEdges(node) : undefined;
-        const positionMergeEdges = isPositionMerge(node) ? edges : undefined;
-        nodeCode = mapNode(node, prevExpr, positionMergeEdges);
-        if (edges && !positionMergeEdges) {
-          nodeCode += `\nappendBatches.recordMergedOutput(${nodeName}, ${JSON.stringify(edges)});`;
+        const edges = tracksBatches ? JSON.stringify(appendPlan.orderedEdges(node)) : undefined;
+        if (edges && isPositionMerge(node)) {
+          const runs = `${varName}_runs`;
+          bodyCode += `  const ${runs} = appendBatches.mergeInputs(${nodeName}, ${edges});\n`;
+          branchCheckStr = `${runs}.length > 0`;
+          nodeCode = mapNode(node, prevExpr, runs);
+        } else {
+          nodeCode = mapNode(node, prevExpr);
+          if (edges) {
+            branchCheckStr = `appendBatches.hasNewInputs(${nodeName}, ${edges})`;
+            nodeCode += `\nappendBatches.recordMergedOutput(${nodeName}, ${edges});`;
+          }
         }
       }
 
@@ -267,8 +278,18 @@ ${mapNode(node, prevExpr).trim()}
       } else if (hasEventTrigger) {
         branchCheckStr = `entryNode === undefined && ${branchCheckStr}`;
       }
-      bodyCode += this.generateNodeBlock(wf.id, node, branchCheckStr, nodeCode);
+      bodyCode += this.generateNodeBlock(wf.id, node, branchCheckStr, nodeCode, !appendPlan.merges.size);
+      if (appendPlan.merges.size) phasedNodes.push(node);
     });
+
+    if (appendPlan.merges.size) {
+      bodyCode += '  });\n';
+      for (const node of phasedNodes) {
+        const name = JSON.stringify(node.name);
+        const traceArgs = [wf.id, node.id || node.name, node.name].map(value => JSON.stringify(value)).join(', ');
+        bodyCode += `  if (!ctx.hasExecutedNode(${name})) ctx.skipNodeTrace(${traceArgs});\n`;
+      }
+    }
 
     const inactiveNodes = new Set<string>();
     for (const node of wf.orderedNodes) {
@@ -311,6 +332,7 @@ registerWorkflow(${JSON.stringify(keys)}, ${functionName});
     node: N8nNode,
     condition: string,
     nodeCode: string,
+    emitSkipTrace = true,
   ): string {
     const traceArgs = [workflowId, node.id || node.name, node.name].map(value => JSON.stringify(value)).join(', ');
     // Prefix the block without changing whitespace inside multiline JavaScript literals.
@@ -324,9 +346,9 @@ registerWorkflow(${JSON.stringify(keys)}, ${functionName});
       throw error;
     }
     finishTrace?.('completed');
-  } else {
+  }${emitSkipTrace ? ` else {
     ctx.skipNodeTrace(${traceArgs});
-  }
+  }` : ''}
 `;
   }
 }
