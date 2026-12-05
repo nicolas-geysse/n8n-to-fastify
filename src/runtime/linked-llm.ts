@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { N8nItem } from './n8n-helper';
 
 export type ModelTransport = 'chat-completions' | 'ollama';
@@ -63,10 +64,31 @@ function connect(model: Model, settings: Record<string, unknown>): ConnectedMode
   return { ...model, endpoint, apiKey };
 }
 
-async function requestModel(connection: ConnectedModel, messages: ChatMessage[]): Promise<string> {
+interface Completion {
+  message?: { content?: unknown };
+  choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
+  usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; completion_tokens_details?: { reasoning_tokens?: unknown } };
+  done_reason?: unknown;
+  prompt_eval_count?: unknown;
+  eval_count?: unknown;
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+const finishReasons = new Set(['stop', 'length', 'load', 'unload', 'tool_calls', 'content_filter', 'function_call']);
+
+async function requestModel(
+  connection: ConnectedModel, messages: ChatMessage[], group: string | undefined, slot: 'primary' | 'fallback',
+): Promise<string> {
   const { endpoint, model, options, transport, apiKey } = connection;
   const ollama = transport === 'ollama';
   const body = ollama ? { model, messages, options, stream: false } : { model, messages, ...options };
+  const started = performance.now();
+  let httpStatus: number | undefined;
+  let result: Completion | null = null;
+  let completed = false;
   try {
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -74,17 +96,36 @@ async function requestModel(connection: ConnectedModel, messages: ChatMessage[])
       headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
       body: JSON.stringify(body),
     });
+    httpStatus = response.status;
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       throw new Error('Model HTTP failure');
     }
-    const result = await response.json() as {
-      message?: { content?: unknown };
-      choices?: Array<{ message?: { content?: unknown } }>;
-    } | null;
+    result = await response.json() as Completion | null;
     const content = ollama ? result?.message?.content : result?.choices?.[0]?.message?.content;
-    if (typeof content === 'string') return content.trim();
-  } catch {}
+    if (typeof content === 'string') {
+      completed = true;
+      return content.trim();
+    }
+  } catch {
+    // The error exposed to workflows deliberately omits endpoint and payload details.
+  } finally {
+    if (group) {
+      const reason = ollama ? result?.done_reason : result?.choices?.[0]?.finish_reason;
+      try {
+        console.info(JSON.stringify({
+          type: 'workflow.model.attempt', schemaVersion: 1, group, slot, transport, httpStatus,
+          completed, durationMs: Math.round(performance.now() - started),
+          finishReason: typeof reason === 'string' && finishReasons.has(reason) ? reason : undefined,
+          inputTokens: count(ollama ? result?.prompt_eval_count : result?.usage?.prompt_tokens),
+          outputTokens: count(ollama ? result?.eval_count : result?.usage?.completion_tokens),
+          reasoningTokens: count(result?.usage?.completion_tokens_details?.reasoning_tokens),
+        }));
+      } catch {
+        // Observability must not affect the model result or trigger a fallback.
+      }
+    }
+  }
   throw new Error('Language model request failed');
 }
 
@@ -105,11 +146,12 @@ export async function runLinkedLlmChain(
   for (let offset = 0; offset < items.length; offset += batchSize) {
     const responses = await Promise.allSettled(items.slice(offset, offset + batchSize).map(async item => {
       const messages = messagesFor(item);
+      const group = process.env.N8N_TO_FASTIFY_TRACE === '1' ? randomUUID() : undefined;
       try {
-        return await requestModel(first, messages);
+        return await requestModel(first, messages, group, 'primary');
       } catch (error) {
         if (!second) throw error;
-        return requestModel(second, messages);
+        return requestModel(second, messages, group, 'fallback');
       }
     }));
     for (const [index, response] of responses.entries()) {
