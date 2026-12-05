@@ -1289,6 +1289,59 @@
     const code = node.parameters?.jsCode || node.parameters?.functionCode;
     return typeof code === "string" && /\$\s*\(/.test(code);
   }
+  function collectCodeNodeParams(node, nodesByName) {
+    const code = node.parameters?.jsCode || node.parameters?.functionCode;
+    if (!usesCodeNodeLookups(node) || !code.includes("params"))
+      return [];
+    const tokens = [...js_tokens_default(code)].filter((token) => ![
+      "WhiteSpace",
+      "LineTerminatorSequence",
+      "SingleLineComment",
+      "MultiLineComment",
+      "HashbangComment"
+    ].includes(token.type));
+    const params = new Map;
+    for (const [index, token] of tokens.entries()) {
+      const previous = tokens[index - 1]?.value;
+      if (token.value !== "$" || tokens[index + 1]?.value !== "(" || previous === "." || previous === "?.")
+        continue;
+      let depth = 1;
+      let end = index + 2;
+      for (;end < tokens.length; end++) {
+        if (tokens[end].value === "(")
+          depth++;
+        if (tokens[end].value === ")" && --depth === 0)
+          break;
+      }
+      const next = tokens[end + 1]?.value;
+      const property = tokens[end + 2]?.value;
+      const bracket = end + (next === "?." ? 2 : 1);
+      const key = tokens[bracket + 1]?.value;
+      const bracketParams = tokens[bracket]?.value === "[" && (key === '"params"' || key === "'params'") && tokens[bracket + 2]?.value === "]";
+      if (!bracketParams && !((next === "." || next === "?.") && property === "params"))
+        continue;
+      const argument = tokens[index + 2];
+      if (end !== index + 3 || argument?.type !== "StringLiteral" || argument.value.includes("\\")) {
+        throw new Error("Code node params require a literal node name");
+      }
+      const name = argument.value.slice(1, -1);
+      const target = nodesByName.get(name);
+      if (!target)
+        continue;
+      const targetParams = target.parameters ?? {};
+      if (hasComputedParams(targetParams))
+        throw new Error("Code node params require literal parameters");
+      params.set(name, JSON.stringify(targetParams));
+    }
+    return [...params];
+  }
+  function hasComputedParams(value) {
+    if (typeof value === "string")
+      return value.startsWith("=");
+    if (value === null || typeof value !== "object")
+      return false;
+    return "__rl" in value && value.__rl === true || Object.values(value).some(hasComputedParams);
+  }
   function usesLegacyNodeReferences(node) {
     if (!isCodeNode(node))
       return false;
@@ -1889,11 +1942,18 @@
         ? currentItems
         : ctx.getNodeRunItems(nodeName, outputIndex, runIndex);
 ` : "";
-      const nodeLookupBinding = usesCodeNodeLookups(ctx.node) ? `      const $ = (name: string) => {
+      const lookupParams = ctx.codeNodeParams?.length ? "      const nodeParams = new Map<string, string>(" + JSON.stringify(ctx.codeNodeParams) + `);
+` : "";
+      const paramsGetter = lookupParams ? `
+          get params() {
+            const serialized = nodeParams.get(name);
+            return serialized === undefined ? undefined : JSON.parse(serialized);
+          },` : "";
+      const nodeLookupBinding = usesCodeNodeLookups(ctx.node) ? `${lookupParams}      const $ = (name: string) => {
         if (!legacyNodeNames.has(name)) throw new Error("Referenced node doesn't exist");
         const target = ctx.getNode(name);
         return {
-          get isExecuted() { return target.isExecuted; },
+          get isExecuted() { return target.isExecuted; },${paramsGetter}
           first: () => target.first() ?? { json: {} },
           item: target.item ?? { json: {} },
           all: target.all,${usesCodeItemMatching(ctx.node) ? `
@@ -3029,7 +3089,8 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
           workflowName: wf.name,
           variableName: varName,
           previousVariableName,
-          legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined
+          legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined,
+          codeNodeParams: collectCodeNodeParams(node, nodesByName)
         });
       };
       triggers.forEach((node) => {

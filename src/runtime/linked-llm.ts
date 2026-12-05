@@ -79,6 +79,14 @@ function count(value: unknown): number | undefined {
 
 const finishReasons = new Set(['stop', 'length', 'load', 'unload', 'tool_calls', 'content_filter', 'function_call']);
 
+// A stalled provider never fails by itself, so the fallback would never run. Each attempt gets its own deadline.
+// Without a valid positive value the request stays unbounded, as before; larger values would overflow timers.
+function modelDeadline(): AbortSignal | undefined {
+  const value = process.env.N8N_TO_FASTIFY_MODEL_DEADLINE_MS ?? '';
+  if (!/^[1-9][0-9]*$/.test(value) || Number(value) > 2_147_483_647) return undefined;
+  return AbortSignal.timeout(Number(value));
+}
+
 async function requestModel(
   connection: ConnectedModel, messages: ChatMessage[], group: string | undefined, slot: 'primary' | 'fallback',
 ): Promise<string> {
@@ -90,11 +98,13 @@ async function requestModel(
   let result: Completion | null = null;
   let completed = false;
   try {
+    const signal = modelDeadline();
     const response = await fetch(endpoint, {
       method: 'POST',
       redirect: 'error',
       headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
     httpStatus = response.status;
     if (!response.ok) {
