@@ -22,6 +22,7 @@ export interface NodeMapperContext {
   variableName: string;
   previousVariableName?: string;
   legacyNodePorts?: Array<[string, number]>;
+  codeNodeParams?: Array<[string, string]>;
 }
 
 /**
@@ -202,11 +203,19 @@ export class NodeMappers {
         : ctx.getNodeRunItems(nodeName, outputIndex, runIndex);\n`
       : '';
 
-    const nodeLookupBinding = usesCodeNodeLookups(ctx.node) ? `      const $ = (name: string) => {
+    const lookupParams = ctx.codeNodeParams?.length
+      ? "      const nodeParams = new Map<string, string>(" + JSON.stringify(ctx.codeNodeParams) + ");\n"
+      : '';
+    const paramsGetter = lookupParams ? `
+          get params() {
+            const serialized = nodeParams.get(name);
+            return serialized === undefined ? undefined : JSON.parse(serialized);
+          },` : '';
+    const nodeLookupBinding = usesCodeNodeLookups(ctx.node) ? `${lookupParams}      const $ = (name: string) => {
         if (!legacyNodeNames.has(name)) throw new Error("Referenced node doesn't exist");
         const target = ctx.getNode(name);
         return {
-          get isExecuted() { return target.isExecuted; },
+          get isExecuted() { return target.isExecuted; },${paramsGetter}
           first: () => target.first() ?? { json: {} },
           item: target.item ?? { json: {} },
           all: target.all,${usesCodeItemMatching(ctx.node) ? `

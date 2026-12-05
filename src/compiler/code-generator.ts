@@ -6,7 +6,7 @@ import { emitMultiReturnPollingLoop, emitPollingLoop } from './polling-code';
 import { getDisabledNodeMode } from './disabled-node';
 import { isPositionMerge } from './mappers/position-merge';
 import { planAppendBatches } from './append-batches';
-import { collectLegacyNodePorts, isCodeNode, usesCodeItemMatching, usesCodeNodeLookups, usesLegacyNodeReferences } from './mappers/code-context';
+import { collectCodeNodeParams, collectLegacyNodePorts, isCodeNode, usesCodeItemMatching, usesCodeNodeLookups, usesLegacyNodeReferences } from './mappers/code-context';
 import { isRawEditFields, usesRawLegacyNodeReferences } from './mappers/raw-edit-fields';
 import { rabbitMqPublisherType } from './mappers/rabbitmq';
 import { s3NodeType } from './mappers/s3';
@@ -207,6 +207,7 @@ ${retryImport}const DateTime = {
         variableName: varName,
         previousVariableName,
         legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined,
+        codeNodeParams: collectCodeNodeParams(node, nodesByName),
       });
     };
 
