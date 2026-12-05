@@ -1,11 +1,25 @@
 import type { N8nNode } from '../core-parser';
 
+// Upstream's native provider nodes handle Retry On Fail through the same wrapper.
+const llmRetrySuffixes = [
+  'openAi',
+  'lmChatOpenAi',
+  'anthropic',
+  'lmChatAnthropic',
+  'googleGemini',
+  'lmChatGoogleGemini',
+  'groq',
+  'lmChatGroq',
+  'chainLlm',
+];
+
 export function usesNodeRetry(node: N8nNode, linkedChain = false): boolean {
   const code = node.type === 'n8n-nodes-base.code' && node.typeVersion === 2 &&
     (node.parameters?.language ?? 'javaScript') === 'javaScript' &&
     (node.parameters?.mode ?? 'runOnceForAllItems') === 'runOnceForAllItems';
   return node.retryOnFail === true &&
-    (code || linkedChain || node.type === 'n8n-nodes-base.httpRequest' || node.type === 'n8n-nodes-base.s3');
+    (code || linkedChain || node.type === 'n8n-nodes-base.httpRequest' || node.type === 'n8n-nodes-base.s3' ||
+      llmRetrySuffixes.some(suffix => node.type.includes(suffix)));
 }
 
 export function withNodeRetry(node: N8nNode, operation: string, linkedChain = false): string {

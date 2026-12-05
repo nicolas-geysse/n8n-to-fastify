@@ -9,7 +9,7 @@ import { mapRabbitMqPublisher, rabbitMqPublisherType } from './rabbitmq';
 import { mapS3Download, s3NodeType } from './s3';
 import { compressionNodeType, mapCompression } from './compression';
 import { convertToFileType, mapConvertToFile } from './convert-to-file';
-import { extractFromFileType, mapExtractFromFile } from './extract-from-file';
+import { extractFromFileType, getExtractFromFileIssue, mapExtractFromFile } from './extract-from-file';
 import { mapWaitInterval, waitNodeType } from './wait-interval';
 import { mapStopAndError, stopAndErrorType } from './stop-and-error';
 import { usesNodeRetry, withNodeRetry } from './node-retry';
@@ -44,7 +44,8 @@ export class NodeMappers {
       return mapConvertToFile(ctx);
     }
 
-    if (type === extractFromFileType) {
+    // Move File to Base64 String keeps the dedicated mapper; other operations use the integrations runtime.
+    if (type === extractFromFileType && !getExtractFromFileIssue(ctx.node)) {
       return mapExtractFromFile(ctx);
     }
 
@@ -70,12 +71,12 @@ export class NodeMappers {
 
     if (type.includes('filter')) {
       return ctx.node.typeVersion >= 2
-        ? this.mapConditionOutputs(ctx, 'Filter')
+        ? this.mapConditionOutputs(ctx, 'filter')
         : this.mapFilterNode(ctx);
     }
 
     if (type.includes('if')) {
-      return this.mapConditionOutputs(ctx, 'Conditional Branch (IF)');
+      return this.mapConditionOutputs(ctx, 'if');
     }
 
     if (type.includes('switch')) {
@@ -107,7 +108,14 @@ export class NodeMappers {
       return this.mapPostgresNode(ctx);
     }
 
-    if (type.includes('openAi') || type.includes('googleGemini') || type.includes('chainLlm')) {
+    if (
+      type.includes('openAi') ||
+      type.includes('anthropic') ||
+      type.includes('googleGemini') ||
+      type.includes('groq') ||
+      type.includes('chainLlm') ||
+      type.includes('lmChat')
+    ) {
       return this.mapLlmNode(ctx);
     }
 
@@ -117,6 +125,30 @@ export class NodeMappers {
 
     if (type === 'n8n-nodes-base.noOp') {
       return this.mapGenericNode(ctx, 'No Operation');
+    }
+
+    if (type === 'n8n-nodes-base.manualTrigger' || type === 'n8n-nodes-base.cron' || type === 'n8n-nodes-base.scheduleTrigger') {
+      return this.mapGenericNode(ctx, `Trigger (${type})`);
+    }
+
+    if (type === 'n8n-nodes-base.splitInBatches') {
+      return this.mapGenericNode(ctx, 'Split In Batches');
+    }
+
+    if (type === 'n8n-nodes-base.extractFromFile') {
+      return this.mapExtractFromFileNode(ctx);
+    }
+
+    if (type === 'n8n-nodes-base.emailSend') {
+      return this.mapEmailSendNode(ctx);
+    }
+
+    if (type === 'n8n-nodes-base.googleCalendar') {
+      return this.mapGoogleCalendarNode(ctx);
+    }
+
+    if (type === 'n8n-nodes-evolution-api.evolutionApi') {
+      return this.mapEvolutionApiNode(ctx);
     }
 
     return this.mapGenericNode(ctx, `Unmapped Node (${type})`);
@@ -131,6 +163,8 @@ export class NodeMappers {
     let responseExpr = 'item?.json || {}';
     if (respondWith === 'allIncomingItems') {
       responseExpr = `${ctx.variableName}.map((i: any) => i.json)`;
+    } else if (respondWith === 'noData') {
+      responseExpr = "''";
     } else if (respondWith === 'json' && params.responseBody) {
       responseExpr = ExpressionParser.parse(params.responseBody);
     } else if (respondWith === 'text' && params.responseBody) {
@@ -301,8 +335,9 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
     ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
   }
 
-  private static parseConditions(group: any, legacyFilter = false): string {
+  private static parseConditions(group: any, mode: 'branch' | 'filter' | 'legacy-filter' = 'branch'): string {
     const conditions: string[] = [];
+    const legacyFilter = mode === 'legacy-filter';
     const firstInputItem = legacyFilter ? undefined : 'firstInputItem';
 
     // n8n v2 conditions structure
@@ -315,6 +350,15 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
           conditions.push(`Boolean(${left})`);
           continue;
         }
+        const looseBoolean = mode === 'filter' && group.options?.typeValidation === 'loose' &&
+          cond.operator?.type === 'boolean';
+        if (looseBoolean) {
+          const parseValue = Number(group.options.version) >= 2 ? 'parseLooseBoolean' : 'parseLegacyLooseBoolean';
+          left = `${parseValue}(${left})`;
+          if ((cond.operator.rightType ?? 'boolean') === 'boolean') {
+            right = `${parseValue}(${right})`;
+          }
+        }
         if (!legacyFilter && group.options?.caseSensitive === false && cond.operator?.type === 'string') {
           const lowerCase = "(value: unknown) => typeof value === 'string' ? value.toLowerCase() : value";
           left = `((${lowerCase})(${left}))`;
@@ -324,20 +368,20 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
         switch (op) {
           case 'equals':
           case 'equal':
-            conditions.push(`(${left} == ${right})`);
+            conditions.push(`(${left} ${looseBoolean ? '===' : '=='} ${right})`);
             break;
           case 'notEquals':
           case 'notEqual':
-            conditions.push(`(${left} != ${right})`);
+            conditions.push(`(${left} ${looseBoolean ? '!==' : '!='} ${right})`);
             break;
           case 'contains':
             conditions.push(`String(${left} ?? '').includes(String(${right} ?? ''))`);
             break;
           case 'true':
-            conditions.push(`(${left} === true)`);
+            conditions.push(looseBoolean ? `Boolean(${left})` : `(${left} === true)`);
             break;
           case 'false':
-            conditions.push(`(${left} === false)`);
+            conditions.push(looseBoolean ? `(!${left})` : `(${left} === false)`);
             break;
           case 'gt':
           case 'larger':
@@ -373,7 +417,7 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
 
   private static mapFilterNode(ctx: NodeMapperContext): string {
     const prevVar = ctx.previousVariableName || 'inputItems';
-    const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions, true);
+    const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions, 'legacy-filter');
 
     return `
     // [Node: ${ctx.node.name}] Filter
@@ -386,14 +430,36 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
     }`;
   }
 
-  private static mapConditionOutputs(ctx: NodeMapperContext, label: string): string {
+  private static mapConditionOutputs(ctx: NodeMapperContext, kind: 'filter' | 'if'): string {
     const prevVar = ctx.previousVariableName || 'inputItems';
-    const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions);
+    const group = ctx.node.parameters?.conditions;
+    const conditionExpr = this.parseConditions(group, kind === 'filter' ? 'filter' : 'branch');
+    const label = kind === 'filter' ? 'Filter' : 'Conditional Branch (IF)';
+    const looseBooleanParser = kind === 'filter' && group?.options?.typeValidation === 'loose' &&
+      Array.isArray(group.conditions) && group.conditions.some((condition: any) => condition.operator?.type === 'boolean')
+      ? (Number(group.options.version) >= 2 ? `
+      const parseLooseBoolean = (value: unknown) => {
+        if (value == null || typeof value === 'boolean') return value;
+        if (typeof value === 'string') {
+          const lower = value.toLowerCase();
+          if (lower === 'true' || lower === 'false') return lower === 'true';
+          if (!value.trim()) return Boolean(value);
+        }
+        try {
+          const number = Number(value);
+          if (number === 0 || number === 1) return number === 1;
+        } catch {
+          // Loose validation falls back to truthiness when conversion fails.
+        }
+        return Boolean(value);
+      };` : `
+      const parseLegacyLooseBoolean = (value: unknown) => value == null ? value : Boolean(value);`)
+      : '';
 
     return `
     // [Node: ${ctx.node.name}] ${label}
     ${ctx.variableName} = ${prevVar} || inputItems;
-    {
+    {${looseBooleanParser}
       const firstInputItem: N8nItem | undefined = ${ctx.variableName}[0];
       const outputs: N8nItem[][] = [[], []];
       for (const item of ${ctx.variableName} as N8nItem[]) {
@@ -676,12 +742,25 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
     }`;
   }
 
+  private static wrapContinueOnError(ctx: NodeMapperContext, body: string): string {
+    if (ctx.node.onError !== 'continueRegularOutput' && ctx.node.onError !== 'continueErrorOutput') {
+      return body;
+    }
+    return `
+    try {${body}
+    } catch (error) {
+      ${ctx.variableName} = [{ json: { error: error instanceof Error ? error.message : String(error) } }];
+      item = ${ctx.variableName}[0];
+      ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});
+    }`;
+  }
+
   private static mapPostgresNode(ctx: NodeMapperContext): string {
     const params = ctx.node.parameters || {};
     const prevVar = ctx.previousVariableName || 'inputItems';
     const queryExpr = ExpressionParser.parse(params.query || 'SELECT 1;');
 
-    return `
+    return this.wrapContinueOnError(ctx, `
     // [Node: ${ctx.node.name}] PostgreSQL Query (via DATABASE_URL env var)
     ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
       const item = currentItem;
@@ -702,44 +781,170 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
       return { json: { ...currentItem.json, _sqlPrepared: sql } };
     }));
     item = ${ctx.variableName}[0] || { json: {} };
-    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
   }
 
   private static mapLlmNode(ctx: NodeMapperContext): string {
     const params = ctx.node.parameters || {};
     const prevVar = ctx.previousVariableName || 'inputItems';
-    const model = params.modelId?.value || params.model || 'gpt-4o-mini';
+    const type = ctx.node.type;
+
+    let provider: 'openai' | 'anthropic' | 'gemini' | 'groq' = 'openai';
+    let defaultModel = 'gpt-4o-mini';
+    if (type.includes('anthropic') || type.includes('Anthropic')) {
+      provider = 'anthropic';
+      defaultModel = 'claude-3-5-sonnet-latest';
+    } else if (type.includes('googleGemini') || type.includes('GoogleGemini')) {
+      provider = 'gemini';
+      defaultModel = 'gemini-2.5-flash';
+    } else if (type.includes('groq') || type.includes('Groq')) {
+      provider = 'groq';
+      defaultModel = 'llama-3.3-70b-versatile';
+    }
+
+    const model = params.modelId?.value || params.model?.value || params.model || defaultModel;
+    const messageValues = Array.isArray(params.messages?.messageValues) ? params.messages.messageValues : [];
+    const systemFromChain = messageValues.find((m: any) => m?.type === 'system')?.message;
+    const userFromChain = messageValues.find((m: any) => m?.type !== 'system')?.message;
     const promptText =
       params.messages?.values?.[0]?.content ||
+      userFromChain ||
       params.prompt ||
       params.text ||
       'Hello';
     const promptExpr = ExpressionParser.parse(promptText);
+    const systemMessage = params.options?.systemMessage ?? params.systemMessage ?? systemFromChain;
+    const systemExpr = systemMessage ? ExpressionParser.parse(systemMessage) : 'undefined';
+    const temperature = params.options?.temperature ?? params.temperature;
+    const maxTokens = params.options?.maxTokens ?? params.options?.maxTokensToSample ?? params.maxTokens;
 
-    return `
-    // [Node: ${ctx.node.name}] Native LLM Completion (OpenAI-compatible REST API)
+    const batchCall = `Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
+      const item = currentItem;
+      const prompt = String(${promptExpr} ?? '');
+      const system = ${systemExpr};
+      const result = await runLlmCompletion({
+        provider: ${JSON.stringify(provider)},
+        model: ${JSON.stringify(model)},
+        prompt,
+        ...(system !== undefined ? { systemMessage: String(system) } : {}),
+        ...(typeof ${JSON.stringify(temperature)} === 'number' ? { temperature: ${JSON.stringify(temperature)} } : {}),
+        ...(typeof ${JSON.stringify(maxTokens)} === 'number' ? { maxTokens: ${JSON.stringify(maxTokens)} } : {}),
+      });
+      return { json: { text: result.text, model: result.model, usage: result.usage } };
+    }))`;
+
+    return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Native LLM Completion (${provider})
+    ${ctx.variableName} = await ${withNodeRetry(ctx.node, batchCall)};
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+  }
+
+  private static mapExtractFromFileNode(ctx: NodeMapperContext): string {
+    const params = ctx.node.parameters || {};
+    const prevVar = ctx.previousVariableName || 'inputItems';
+    const operation = params.operation || 'binaryToPropery';
+    const binaryPropertyName = ExpressionParser.parse(params.binaryPropertyName || 'data');
+    const destinationKey = ExpressionParser.parse(params.destinationKey || 'data');
+
+    return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Extract From File
+    ${ctx.variableName} = (${prevVar} || inputItems).map((currentItem: N8nItem) => {
+      const item = currentItem;
+      return extractFromFileItem(
+        currentItem,
+        ${JSON.stringify(operation)},
+        String(${binaryPropertyName} ?? 'data'),
+        String(${destinationKey} ?? 'data'),
+      );
+    });
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+  }
+
+  private static mapEmailSendNode(ctx: NodeMapperContext): string {
+    const params = ctx.node.parameters || {};
+    const prevVar = ctx.previousVariableName || 'inputItems';
+    const fromExpr = params.fromEmail ? ExpressionParser.parse(params.fromEmail) : 'undefined';
+    const toExpr = ExpressionParser.parse(params.toEmail || '');
+    const subjectExpr = ExpressionParser.parse(params.subject || '');
+    const textExpr = params.text ? ExpressionParser.parse(params.text) : 'undefined';
+    const htmlExpr = params.html ? ExpressionParser.parse(params.html) : 'undefined';
+
+    return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Send Email
     ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
       const item = currentItem;
-      const apiKey = process.env.OPENAI_API_KEY || process.env.LLM_API_KEY || '';
-      const baseUrl = process.env.LLM_BASE_URL || 'https://api.openai.com/v1';
-      const prompt = ${promptExpr};
-      const res = await fetch(\`\${baseUrl}/chat/completions\`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': \`Bearer \${apiKey}\`
-        },
-        body: JSON.stringify({
-          model: ${JSON.stringify(model)},
-          messages: [{ role: 'user', content: String(prompt) }]
-        })
+      return sendEmailItem({
+        ...( ${fromExpr} !== undefined ? { from: String(${fromExpr}) } : {}),
+        to: String(${toExpr} ?? ''),
+        subject: String(${subjectExpr} ?? ''),
+        ...( ${textExpr} !== undefined ? { text: String(${textExpr}) } : {}),
+        ...( ${htmlExpr} !== undefined ? { html: String(${htmlExpr}) } : {}),
       });
-      const data: any = await res.json();
-      const text = data?.choices?.[0]?.message?.content || '';
-      return { json: { text, model: ${JSON.stringify(model)}, usage: data?.usage } };
     }));
     item = ${ctx.variableName}[0] || { json: {} };
-    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+  }
+
+  private static mapGoogleCalendarNode(ctx: NodeMapperContext): string {
+    const params = ctx.node.parameters || {};
+    const prevVar = ctx.previousVariableName || 'inputItems';
+    const operation = params.operation || 'getAll';
+    const calendarId = typeof params.calendar === 'object' ? (params.calendar?.value || 'primary') : (params.calendar || 'primary');
+    const calExpr = ExpressionParser.parse(calendarId);
+    const eventIdExpr = params.eventId ? ExpressionParser.parse(params.eventId) : 'undefined';
+    const rawSummary = params.additionalFields?.summary ?? params.summary;
+    const summaryExpr = rawSummary ? ExpressionParser.parse(rawSummary) : 'undefined';
+    const startExpr = params.start ? ExpressionParser.parse(params.start) : 'undefined';
+    const endExpr = params.end ? ExpressionParser.parse(params.end) : 'undefined';
+    const descExpr = params.additionalFields?.description ? ExpressionParser.parse(params.additionalFields.description) : 'undefined';
+
+    return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Google Calendar
+    ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
+      const item = currentItem;
+      return runGoogleCalendar({
+        operation: ${JSON.stringify(operation)},
+        calendarId: String(${calExpr} ?? 'primary'),
+        ...( ${eventIdExpr} !== undefined ? { eventId: String(${eventIdExpr}) } : {}),
+        ...( ${summaryExpr} !== undefined ? { summary: String(${summaryExpr}) } : {}),
+        ...( ${startExpr} !== undefined ? { start: String(${startExpr}) } : {}),
+        ...( ${endExpr} !== undefined ? { end: String(${endExpr}) } : {}),
+        ...( ${descExpr} !== undefined ? { description: String(${descExpr}) } : {}),
+      });
+    }));
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+  }
+
+  private static mapEvolutionApiNode(ctx: NodeMapperContext): string {
+    const params = ctx.node.parameters || {};
+    const prevVar = ctx.previousVariableName || 'inputItems';
+    const resource = params.resource || 'messages-api';
+    const operation = params.operation || 'sendText';
+    const instanceExpr = params.instanceName ? ExpressionParser.parse(params.instanceName) : 'undefined';
+    const remoteJidExpr = ExpressionParser.parse(params.remoteJid || params.number || '');
+    const textExpr = ExpressionParser.parse(params.messageText || params.text || params.caption || '');
+    const mediaExpr = params.media ? ExpressionParser.parse(params.media) : 'undefined';
+    const messageIdExpr = params.messageId ? ExpressionParser.parse(params.messageId) : 'undefined';
+
+    return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Evolution API
+    ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
+      const item = currentItem;
+      return runEvolutionApi({
+        resource: ${JSON.stringify(resource)},
+        operation: ${JSON.stringify(operation)},
+        ...( ${instanceExpr} !== undefined ? { instanceName: String(${instanceExpr}) } : {}),
+        remoteJid: String(${remoteJidExpr} ?? ''),
+        messageText: String(${textExpr} ?? ''),
+        ...( ${mediaExpr} !== undefined ? { mediaUrl: String(${mediaExpr}) } : {}),
+        ...( ${messageIdExpr} !== undefined ? { messageId: String(${messageIdExpr}) } : {}),
+      });
+    }));
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
   }
 
   private static mapGenericNode(ctx: NodeMapperContext, label: string): string {

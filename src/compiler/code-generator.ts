@@ -12,7 +12,7 @@ import { rabbitMqPublisherType } from './mappers/rabbitmq';
 import { s3NodeType } from './mappers/s3';
 import { compressionNodeType } from './mappers/compression';
 import { convertToFileType } from './mappers/convert-to-file';
-import { extractFromFileType } from './mappers/extract-from-file';
+import { extractFromFileType, getExtractFromFileIssue } from './mappers/extract-from-file';
 import { stopAndErrorType } from './mappers/stop-and-error';
 import { waitNodeType } from './mappers/wait-interval';
 import { continuesHttpOnErrorOutput, continuesHttpOnRegularOutput, usesFileResponse, usesJsonHeaders, usesMultipartBody, usesHttpLegacyNodeReferences } from './mappers/http-request';
@@ -92,7 +92,7 @@ export class CodeGenerator {
     const jsonFileImport = wf.nodes.some(node => node.type === convertToFileType)
       ? `import { convertItemsToJsonFile } from '${runtimePrefix}/convert-to-json';\n`
       : '';
-    const extractFileImport = wf.nodes.some(node => node.type === extractFromFileType)
+    const extractFileImport = wf.nodes.some(node => node.type === extractFromFileType && !getExtractFromFileIssue(node))
       ? `import { extractBase64Items } from '${runtimePrefix}/extract-from-file';\n`
       : '';
     const httpRequestImport = wf.nodes.some(node =>
@@ -109,6 +109,30 @@ export class CodeGenerator {
       node.type.includes('httpRequest') && node.parameters?.jsonBody && !usesMultipartBody(node.parameters) &&
       ['POST', 'PUT', 'PATCH'].includes((node.parameters.method ?? 'GET').toUpperCase())
     ) ? `import { encodeJsonRequestBody } from '${runtimePrefix}/http-request';\n` : '';
+    // Chains with linked model sub-nodes use the linked-model runtime; other LLM nodes use the provider path.
+    const llmImport = wf.nodes.some(node =>
+      !chains.has(node) && !modelSubnodes.has(node) &&
+      ['openAi', 'lmChatOpenAi', 'anthropic', 'lmChatAnthropic', 'googleGemini', 'lmChatGoogleGemini', 'groq', 'lmChatGroq', 'chainLlm']
+        .some(suffix => node.type.includes(suffix))
+    )
+      ? `import { runLlmCompletion } from '${runtimePrefix}/llm';\n`
+      : '';
+    const integrationImports = new Set<string>();
+    if (wf.nodes.some(node => node.type === extractFromFileType && getExtractFromFileIssue(node))) {
+      integrationImports.add('extractFromFileItem');
+    }
+    if (wf.nodes.some(node => node.type === 'n8n-nodes-base.emailSend')) {
+      integrationImports.add('sendEmailItem');
+    }
+    if (wf.nodes.some(node => node.type === 'n8n-nodes-base.googleCalendar')) {
+      integrationImports.add('runGoogleCalendar');
+    }
+    if (wf.nodes.some(node => node.type === 'n8n-nodes-evolution-api.evolutionApi')) {
+      integrationImports.add('runEvolutionApi');
+    }
+    const integrationsImport = integrationImports.size > 0
+      ? `import { ${[...integrationImports].join(', ')} } from '${runtimePrefix}/integrations';\n`
+      : '';
 
     const httpStatusImport = wf.nodes.some(node => node.type.includes('httpRequest'))
       ? `import { fetchWithStatus } from '${runtimePrefix}/http-request';\n`
@@ -126,7 +150,7 @@ export class CodeGenerator {
     const imports = `${codeHttpRequestImport}import { WorkflowContext } from '${runtimePrefix}/workflow-context';
 import { n8n, N8nItem } from '${runtimePrefix}/n8n-helper';
 ${communityImports}import { executeSubworkflow, registerWorkflow } from '${runtimePrefix}/workflow-registry';
-${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
+${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}${llmImport}${integrationsImport}
 ${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}${legacyNames}
 ${retryImport}const DateTime = {
   now: () => ({

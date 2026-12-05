@@ -10,6 +10,7 @@ test.each([
   { property: 'attachment', field: 'attachment', endpoint: '/download', fileName: 'attachment.bin', fullResponse: true },
   { property: 'attachment', field: 'attachment', endpoint: '/download', fileName: 'attachment.bin', fullResponse: '={{ $json.withMetadata }}' },
   { property: 'attachment', field: 'attachment', endpoint: '/report.custom?download=1', fileName: 'report.custom', fullResponse: true, extension: 'custom', mime: 'application/x-n2f-fixture-custom' },
+  { property: undefined, field: 'data', endpoint: '/report.custom?download=1', fileName: 'report.custom', fullResponse: false, extension: 'custom', mime: 'application/x-n2f-fixture-custom' },
   { field: 'data', endpoint: '/download', fileName: 'résumé.zip', fullResponse: false, extension: 'zip', disposition: "attachment; filename=archive.bin; filename*=UTF-8''r%C3%A9sum%C3%A9.zip" },
   { field: 'data', endpoint: '/download', fileName: 'archive;v2.zip', fullResponse: false, extension: 'zip', disposition: 'attachment; filename="archive;v2.zip"; filename*=UTF-8\'\'bad%ZZ' },
 ])('compiled HTTP file responses preserve bytes and emit $fileName into $field with fullResponse=$fullResponse', async ({ property, field, endpoint, fileName, fullResponse, extension = 'bin', mime = 'application/octet-stream', disposition }) => {

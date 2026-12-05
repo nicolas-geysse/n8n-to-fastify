@@ -39,11 +39,16 @@ export const n8n = {
     throw new Error('Edit Fields expected a number');
   },
 
-  /** Set a nested Edit Fields property with dot or numeric bracket notation. */
+  /**
+   * Safely sets a nested property using dot or numeric bracket notation (used by Set / Edit Fields).
+   * Guards against prototype pollution on __proto__, constructor, and prototype segments.
+   */
   setNestedProperty(obj: Record<string, any>, path: string, value: any): void {
-    const parts = Object.hasOwn(obj, path) ? [path] : path
-      .replace(/\[(0|[1-9]\d*)\](?=\.|\[|$)/g, (_, index, offset) => offset === 0 ? index : '.' + index)
-      .split('.');
+    const parts = Object.hasOwn(obj, path)
+      ? [path]
+      : path
+          .replace(/\[(0|[1-9]\d*)\](?=\.|\[|$)/g, (_, index, offset) => (offset === 0 ? index : `.${index}`))
+          .split('.');
     if (parts.some(part => part === '__proto__' || part === 'constructor' || part === 'prototype')) return;
 
     let current = obj;

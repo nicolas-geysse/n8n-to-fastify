@@ -379,7 +379,7 @@
       nodes.forEach((node) => {
         node.incomingConnections = incomingMap.get(node.name) || [];
       });
-      const triggers = nodes.filter((node) => node.type === rabbitMqTriggerType || node.type === postgresTriggerType || node.type.includes("webhook") || node.type.includes("trigger") || node.type.includes("cron"));
+      const triggers = nodes.filter((node) => node.type === rabbitMqTriggerType || node.type === postgresTriggerType || node.type.toLowerCase().includes("webhook") && !node.type.includes("respondToWebhook") || node.type.toLowerCase().includes("trigger") && !node.type.includes("executeWorkflowTrigger") || node.type.toLowerCase().includes("cron"));
       const triggerNames = new Set(triggers.map((t) => t.name));
       nodes.forEach((node) => {
         const ancestorTriggers = new Set;
@@ -403,7 +403,7 @@
       const schedule = pollingLoops.length ? projectPollingSchedule(nodes, connections, pollingLoops) : { nodes, connections };
       const entryGroups = new Map(pollingLoops.map((loop) => [loop.entry, loop.nodes]));
       const nodeByName = new Map(nodes.map((node) => [node.name, node]));
-      const orderedNodes = this.topologicalSort(schedule.nodes, schedule.connections, useCanvasOrder).flatMap((node) => entryGroups.get(node.name)?.map((name) => nodeByName.get(name)) ?? [node]);
+      const orderedNodes = this.topologicalSort(schedule.nodes, schedule.connections, useCanvasOrder).flatMap((node) => entryGroups.get(node.name)?.map((name2) => nodeByName.get(name2)) ?? [node]);
       return {
         id,
         name,
@@ -1010,7 +1010,215 @@
       result = result.replace(/\$env\.([a-zA-Z0-9_]+)/g, (_, envVar) => {
         return `process.env.${envVar}`;
       });
+      result = this.rewriteBinaryReferences(result);
       return result;
+    }
+    static rewriteBinaryReferences(code) {
+      if (!code.includes("$binary"))
+        return code;
+      let out = "";
+      let i = 0;
+      const len = code.length;
+      const templateBraceStack = [];
+      const isIdentChar = (ch) => /[a-zA-Z0-9_$]/.test(ch);
+      const skipWs = (pos) => {
+        while (pos < len && /\s/.test(code[pos]))
+          pos++;
+        return pos;
+      };
+      const prevNonWsChar = (str) => {
+        for (let p = str.length - 1;p >= 0; p--) {
+          if (!/\s/.test(str[p]))
+            return str[p];
+        }
+        return "";
+      };
+      while (i < len) {
+        const ch = code[i];
+        if (ch === "/" && code[i + 1] === "/") {
+          const end = code.indexOf(`
+`, i);
+          const sliceEnd = end === -1 ? len : end + 1;
+          out += code.slice(i, sliceEnd);
+          i = sliceEnd;
+          continue;
+        }
+        if (ch === "/" && code[i + 1] === "*") {
+          const end = code.indexOf("*/", i + 2);
+          const sliceEnd = end === -1 ? len : end + 2;
+          out += code.slice(i, sliceEnd);
+          i = sliceEnd;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          const quote = ch;
+          let j = i + 1;
+          while (j < len) {
+            if (code[j] === "\\") {
+              j += 2;
+              continue;
+            }
+            if (code[j] === quote) {
+              j++;
+              break;
+            }
+            j++;
+          }
+          out += code.slice(i, j);
+          i = j;
+          continue;
+        }
+        if (ch === "`") {
+          out += "`";
+          i++;
+          while (i < len) {
+            if (code[i] === "\\") {
+              out += code.slice(i, i + 2);
+              i += 2;
+              continue;
+            }
+            if (code[i] === "$" && code[i + 1] === "{") {
+              out += "${";
+              i += 2;
+              templateBraceStack.push(1);
+              break;
+            }
+            if (code[i] === "`") {
+              out += "`";
+              i++;
+              break;
+            }
+            out += code[i];
+            i++;
+          }
+          continue;
+        }
+        if (templateBraceStack.length > 0) {
+          if (ch === "{") {
+            templateBraceStack[templateBraceStack.length - 1]++;
+          } else if (ch === "}") {
+            templateBraceStack[templateBraceStack.length - 1]--;
+            if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+              templateBraceStack.pop();
+              out += "}";
+              i++;
+              while (i < len) {
+                if (code[i] === "\\") {
+                  out += code.slice(i, i + 2);
+                  i += 2;
+                  continue;
+                }
+                if (code[i] === "$" && code[i + 1] === "{") {
+                  out += "${";
+                  i += 2;
+                  templateBraceStack.push(1);
+                  break;
+                }
+                if (code[i] === "`") {
+                  out += "`";
+                  i++;
+                  break;
+                }
+                out += code[i];
+                i++;
+              }
+              continue;
+            }
+          }
+        }
+        if (ch === "/") {
+          const prev = prevNonWsChar(out);
+          const canStartRegex = !prev || "({[,;=!&|?:~+-*%^<>".includes(prev);
+          if (canStartRegex) {
+            let j = i + 1;
+            let inClass = false;
+            while (j < len) {
+              if (code[j] === "\\") {
+                j += 2;
+                continue;
+              }
+              if (code[j] === "[")
+                inClass = true;
+              else if (code[j] === "]")
+                inClass = false;
+              else if (code[j] === "/" && !inClass) {
+                j++;
+                while (j < len && /[gimsuvy]/.test(code[j]))
+                  j++;
+                break;
+              }
+              j++;
+            }
+            out += code.slice(i, j);
+            i = j;
+            continue;
+          }
+        }
+        if (code.startsWith("$binary", i) && (i === 0 || !isIdentChar(code[i - 1])) && (i + 7 >= len || !isIdentChar(code[i + 7]))) {
+          const prev = prevNonWsChar(out);
+          const afterPos = skipWs(i + 7);
+          const next = code[afterPos] ?? "";
+          if (prev === ".") {
+            out += "$binary";
+            i += 7;
+            continue;
+          }
+          const isObjectEntry = prev === "{" || prev === ",";
+          if (isObjectEntry && next === ":") {
+            out += "$binary";
+            i += 7;
+            continue;
+          }
+          if (isObjectEntry && (next === "," || next === "}")) {
+            out += "$binary: item?.binary";
+            i += 7;
+            continue;
+          }
+          out += "item?.binary";
+          i += 7;
+          while (i < len) {
+            if (code[i] === "?" && code[i + 1] === ".") {
+              i += 2;
+              if (code[i] === "[") {
+                out += "?.[";
+                i++;
+                break;
+              }
+              const start = i;
+              while (i < len && /[a-zA-Z0-9_$]/.test(code[i]))
+                i++;
+              if (i > start) {
+                out += "?." + code.slice(start, i);
+                continue;
+              }
+              out += "?.";
+              break;
+            }
+            if (code[i] === ".") {
+              const start = i + 1;
+              let end = start;
+              while (end < len && /[a-zA-Z0-9_$]/.test(code[end]))
+                end++;
+              if (end > start) {
+                out += "?." + code.slice(start, end);
+                i = end;
+                continue;
+              }
+              break;
+            }
+            if (code[i] === "[") {
+              out += "?.[";
+              i++;
+              break;
+            }
+            break;
+          }
+          continue;
+        }
+        out += ch;
+        i++;
+      }
+      return out;
     }
   }
 
@@ -1035,22 +1243,30 @@
       throw new Error(`Node ${JSON.stringify(ctx.node.name)}: ${issue}`);
     const params = ctx.node.parameters;
     const portCount = params.numberInputs ?? 2;
-    const sources = Array.from({ length: portCount }, () => []);
-    for (const { sourceNode, outputIndex, inputIndex = 0 } of ctx.node.incomingConnections ?? []) {
-      sources[inputIndex].push(`ctx.getNodeOutput(${JSON.stringify(sourceNode)}, ${outputIndex}) || []`);
-    }
-    const inputs = sources.map((port) => `[${port.join(", ")}].flat()`);
     const options = params.options ?? {};
     const includeUnpaired = ExpressionParser.parse(options.includeUnpaired ?? false);
-    return `
-    {
-      const inputs: N8nItem[][] = [${inputs.join(", ")}];
+    const nodeName = JSON.stringify(ctx.node.name);
+    const merge = `
       const merged = ((item: N8nItem) => mergeByPosition(
         inputs, Boolean(${includeUnpaired}), ${JSON.stringify(options.clashHandling?.values ?? {})},
       ))(inputs[0][0] || { json: {} });
       ${ctx.variableName} = merged;
       item = merged[0] || { json: {} };
-      ctx.setNodeOutputs(${JSON.stringify(ctx.node.name)}, [[0, merged]], merged);
+      ctx.setNodeOutputs(${nodeName}, [[0, merged]], merged);`;
+    if (ctx.positionMergeRuns) {
+      return `
+    await appendBatches.runMerge(${nodeName}, ${ctx.positionMergeRuns}, async (received) => {
+      const inputs = Array.from({ length: ${portCount} }, (_, port) => received[port] ?? []);${merge}
+    });`;
+    }
+    const sources = Array.from({ length: portCount }, () => []);
+    for (const { sourceNode, outputIndex, inputIndex = 0 } of ctx.node.incomingConnections ?? []) {
+      sources[inputIndex].push(`ctx.getNodeOutput(${JSON.stringify(sourceNode)}, ${outputIndex}) || []`);
+    }
+    const inputs = sources.map((port) => `[${port.join(", ")}].flat()`);
+    return `
+    {
+      const inputs: N8nItem[][] = [${inputs.join(", ")}];${merge}
     }`;
   }
 
@@ -1237,9 +1453,20 @@
   }
 
   // src/compiler/mappers/node-retry.ts
+  var llmRetrySuffixes = [
+    "openAi",
+    "lmChatOpenAi",
+    "anthropic",
+    "lmChatAnthropic",
+    "googleGemini",
+    "lmChatGoogleGemini",
+    "groq",
+    "lmChatGroq",
+    "chainLlm"
+  ];
   function usesNodeRetry(node, linkedChain = false) {
     const code = node.type === "n8n-nodes-base.code" && node.typeVersion === 2 && (node.parameters?.language ?? "javaScript") === "javaScript" && (node.parameters?.mode ?? "runOnceForAllItems") === "runOnceForAllItems";
-    return node.retryOnFail === true && (code || linkedChain || node.type === "n8n-nodes-base.httpRequest" || node.type === "n8n-nodes-base.s3");
+    return node.retryOnFail === true && (code || linkedChain || node.type === "n8n-nodes-base.httpRequest" || node.type === "n8n-nodes-base.s3" || llmRetrySuffixes.some((suffix) => node.type.includes(suffix)));
   }
   function withNodeRetry(node, operation, linkedChain = false) {
     if (!usesNodeRetry(node, linkedChain))
@@ -1545,7 +1772,7 @@
       if (type === convertToFileType) {
         return mapConvertToFile(ctx);
       }
-      if (type === extractFromFileType) {
+      if (type === extractFromFileType && !getExtractFromFileIssue(ctx.node)) {
         return mapExtractFromFile(ctx);
       }
       if (type === compressionNodeType) {
@@ -1564,10 +1791,10 @@
         return this.mapSubworkflowNode(ctx);
       }
       if (type.includes("filter")) {
-        return ctx.node.typeVersion >= 2 ? this.mapConditionOutputs(ctx, "Filter") : this.mapFilterNode(ctx);
+        return ctx.node.typeVersion >= 2 ? this.mapConditionOutputs(ctx, "filter") : this.mapFilterNode(ctx);
       }
       if (type.includes("if")) {
-        return this.mapConditionOutputs(ctx, "Conditional Branch (IF)");
+        return this.mapConditionOutputs(ctx, "if");
       }
       if (type.includes("switch")) {
         return this.mapSwitchNode(ctx);
@@ -1592,7 +1819,7 @@
       if (type.includes("postgres")) {
         return this.mapPostgresNode(ctx);
       }
-      if (type.includes("openAi") || type.includes("googleGemini") || type.includes("chainLlm")) {
+      if (type.includes("openAi") || type.includes("anthropic") || type.includes("googleGemini") || type.includes("groq") || type.includes("chainLlm") || type.includes("lmChat")) {
         return this.mapLlmNode(ctx);
       }
       if (type === waitNodeType) {
@@ -1600,6 +1827,24 @@
       }
       if (type === "n8n-nodes-base.noOp") {
         return this.mapGenericNode(ctx, "No Operation");
+      }
+      if (type === "n8n-nodes-base.manualTrigger" || type === "n8n-nodes-base.cron" || type === "n8n-nodes-base.scheduleTrigger") {
+        return this.mapGenericNode(ctx, `Trigger (${type})`);
+      }
+      if (type === "n8n-nodes-base.splitInBatches") {
+        return this.mapGenericNode(ctx, "Split In Batches");
+      }
+      if (type === "n8n-nodes-base.extractFromFile") {
+        return this.mapExtractFromFileNode(ctx);
+      }
+      if (type === "n8n-nodes-base.emailSend") {
+        return this.mapEmailSendNode(ctx);
+      }
+      if (type === "n8n-nodes-base.googleCalendar") {
+        return this.mapGoogleCalendarNode(ctx);
+      }
+      if (type === "n8n-nodes-evolution-api.evolutionApi") {
+        return this.mapEvolutionApiNode(ctx);
       }
       return this.mapGenericNode(ctx, `Unmapped Node (${type})`);
     }
@@ -1611,6 +1856,8 @@
       let responseExpr = "item?.json || {}";
       if (respondWith === "allIncomingItems") {
         responseExpr = `${ctx.variableName}.map((i: any) => i.json)`;
+      } else if (respondWith === "noData") {
+        responseExpr = "''";
       } else if (respondWith === "json" && params.responseBody) {
         responseExpr = ExpressionParser.parse(params.responseBody);
       } else if (respondWith === "text" && params.responseBody) {
@@ -1646,6 +1893,7 @@
         if (!legacyNodeNames.has(name)) throw new Error("Referenced node doesn't exist");
         const target = ctx.getNode(name);
         return {
+          get isExecuted() { return target.isExecuted; },
           first: () => target.first() ?? { json: {} },
           item: target.item ?? { json: {} },
           all: target.all,${usesCodeItemMatching(ctx.node) ? `
@@ -1747,8 +1995,9 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
     item = ${ctx.variableName}[0] || { json: {} };
     ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
     }
-    static parseConditions(group, legacyFilter = false) {
+    static parseConditions(group, mode = "branch") {
       const conditions = [];
+      const legacyFilter = mode === "legacy-filter";
       const firstInputItem = legacyFilter ? undefined : "firstInputItem";
       if (Array.isArray(group?.conditions)) {
         for (const cond of group.conditions) {
@@ -1759,6 +2008,14 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
             conditions.push(`Boolean(${left})`);
             continue;
           }
+          const looseBoolean = mode === "filter" && group.options?.typeValidation === "loose" && cond.operator?.type === "boolean";
+          if (looseBoolean) {
+            const parseValue = Number(group.options.version) >= 2 ? "parseLooseBoolean" : "parseLegacyLooseBoolean";
+            left = `${parseValue}(${left})`;
+            if ((cond.operator.rightType ?? "boolean") === "boolean") {
+              right = `${parseValue}(${right})`;
+            }
+          }
           if (!legacyFilter && group.options?.caseSensitive === false && cond.operator?.type === "string") {
             const lowerCase = "(value: unknown) => typeof value === 'string' ? value.toLowerCase() : value";
             left = `((${lowerCase})(${left}))`;
@@ -1767,20 +2024,20 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
           switch (op) {
             case "equals":
             case "equal":
-              conditions.push(`(${left} == ${right})`);
+              conditions.push(`(${left} ${looseBoolean ? "===" : "=="} ${right})`);
               break;
             case "notEquals":
             case "notEqual":
-              conditions.push(`(${left} != ${right})`);
+              conditions.push(`(${left} ${looseBoolean ? "!==" : "!="} ${right})`);
               break;
             case "contains":
               conditions.push(`String(${left} ?? '').includes(String(${right} ?? ''))`);
               break;
             case "true":
-              conditions.push(`(${left} === true)`);
+              conditions.push(looseBoolean ? `Boolean(${left})` : `(${left} === true)`);
               break;
             case "false":
-              conditions.push(`(${left} === false)`);
+              conditions.push(looseBoolean ? `(!${left})` : `(${left} === false)`);
               break;
             case "gt":
             case "larger":
@@ -1814,7 +2071,7 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
     }
     static mapFilterNode(ctx) {
       const prevVar = ctx.previousVariableName || "inputItems";
-      const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions, true);
+      const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions, "legacy-filter");
       return `
     // [Node: ${ctx.node.name}] Filter
     ${ctx.variableName} = ${prevVar} || inputItems;
@@ -1825,13 +2082,32 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
       ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName}, activeIndex);
     }`;
     }
-    static mapConditionOutputs(ctx, label) {
+    static mapConditionOutputs(ctx, kind) {
       const prevVar = ctx.previousVariableName || "inputItems";
-      const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions);
+      const group = ctx.node.parameters?.conditions;
+      const conditionExpr = this.parseConditions(group, kind === "filter" ? "filter" : "branch");
+      const label = kind === "filter" ? "Filter" : "Conditional Branch (IF)";
+      const looseBooleanParser = kind === "filter" && group?.options?.typeValidation === "loose" && Array.isArray(group.conditions) && group.conditions.some((condition) => condition.operator?.type === "boolean") ? Number(group.options.version) >= 2 ? `
+      const parseLooseBoolean = (value: unknown) => {
+        if (value == null || typeof value === 'boolean') return value;
+        if (typeof value === 'string') {
+          const lower = value.toLowerCase();
+          if (lower === 'true' || lower === 'false') return lower === 'true';
+          if (!value.trim()) return Boolean(value);
+        }
+        try {
+          const number = Number(value);
+          if (number === 0 || number === 1) return number === 1;
+        } catch {
+          // Loose validation falls back to truthiness when conversion fails.
+        }
+        return Boolean(value);
+      };` : `
+      const parseLegacyLooseBoolean = (value: unknown) => value == null ? value : Boolean(value);` : "";
       return `
     // [Node: ${ctx.node.name}] ${label}
     ${ctx.variableName} = ${prevVar} || inputItems;
-    {
+    {${looseBooleanParser}
       const firstInputItem: N8nItem | undefined = ${ctx.variableName}[0];
       const outputs: N8nItem[][] = [[], []];
       for (const item of ${ctx.variableName} as N8nItem[]) {
@@ -2087,11 +2363,23 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
       ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});
     }`;
     }
+    static wrapContinueOnError(ctx, body) {
+      if (ctx.node.onError !== "continueRegularOutput" && ctx.node.onError !== "continueErrorOutput") {
+        return body;
+      }
+      return `
+    try {${body}
+    } catch (error) {
+      ${ctx.variableName} = [{ json: { error: error instanceof Error ? error.message : String(error) } }];
+      item = ${ctx.variableName}[0];
+      ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});
+    }`;
+    }
     static mapPostgresNode(ctx) {
       const params = ctx.node.parameters || {};
       const prevVar = ctx.previousVariableName || "inputItems";
       const queryExpr = ExpressionParser.parse(params.query || "SELECT 1;");
-      return `
+      return this.wrapContinueOnError(ctx, `
     // [Node: ${ctx.node.name}] PostgreSQL Query (via DATABASE_URL env var)
     ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
       const item = currentItem;
@@ -2112,38 +2400,152 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
       return { json: { ...currentItem.json, _sqlPrepared: sql } };
     }));
     item = ${ctx.variableName}[0] || { json: {} };
-    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
     }
     static mapLlmNode(ctx) {
       const params = ctx.node.parameters || {};
       const prevVar = ctx.previousVariableName || "inputItems";
-      const model = params.modelId?.value || params.model || "gpt-4o-mini";
-      const promptText = params.messages?.values?.[0]?.content || params.prompt || params.text || "Hello";
+      const type = ctx.node.type;
+      let provider = "openai";
+      let defaultModel = "gpt-4o-mini";
+      if (type.includes("anthropic") || type.includes("Anthropic")) {
+        provider = "anthropic";
+        defaultModel = "claude-3-5-sonnet-latest";
+      } else if (type.includes("googleGemini") || type.includes("GoogleGemini")) {
+        provider = "gemini";
+        defaultModel = "gemini-2.5-flash";
+      } else if (type.includes("groq") || type.includes("Groq")) {
+        provider = "groq";
+        defaultModel = "llama-3.3-70b-versatile";
+      }
+      const model = params.modelId?.value || params.model?.value || params.model || defaultModel;
+      const messageValues = Array.isArray(params.messages?.messageValues) ? params.messages.messageValues : [];
+      const systemFromChain = messageValues.find((m) => m?.type === "system")?.message;
+      const userFromChain = messageValues.find((m) => m?.type !== "system")?.message;
+      const promptText = params.messages?.values?.[0]?.content || userFromChain || params.prompt || params.text || "Hello";
       const promptExpr = ExpressionParser.parse(promptText);
-      return `
-    // [Node: ${ctx.node.name}] Native LLM Completion (OpenAI-compatible REST API)
+      const systemMessage = params.options?.systemMessage ?? params.systemMessage ?? systemFromChain;
+      const systemExpr = systemMessage ? ExpressionParser.parse(systemMessage) : "undefined";
+      const temperature = params.options?.temperature ?? params.temperature;
+      const maxTokens = params.options?.maxTokens ?? params.options?.maxTokensToSample ?? params.maxTokens;
+      const batchCall = `Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
+      const item = currentItem;
+      const prompt = String(${promptExpr} ?? '');
+      const system = ${systemExpr};
+      const result = await runLlmCompletion({
+        provider: ${JSON.stringify(provider)},
+        model: ${JSON.stringify(model)},
+        prompt,
+        ...(system !== undefined ? { systemMessage: String(system) } : {}),
+        ...(typeof ${JSON.stringify(temperature)} === 'number' ? { temperature: ${JSON.stringify(temperature)} } : {}),
+        ...(typeof ${JSON.stringify(maxTokens)} === 'number' ? { maxTokens: ${JSON.stringify(maxTokens)} } : {}),
+      });
+      return { json: { text: result.text, model: result.model, usage: result.usage } };
+    }))`;
+      return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Native LLM Completion (${provider})
+    ${ctx.variableName} = await ${withNodeRetry(ctx.node, batchCall)};
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+    }
+    static mapExtractFromFileNode(ctx) {
+      const params = ctx.node.parameters || {};
+      const prevVar = ctx.previousVariableName || "inputItems";
+      const operation = params.operation || "binaryToPropery";
+      const binaryPropertyName = ExpressionParser.parse(params.binaryPropertyName || "data");
+      const destinationKey = ExpressionParser.parse(params.destinationKey || "data");
+      return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Extract From File
+    ${ctx.variableName} = (${prevVar} || inputItems).map((currentItem: N8nItem) => {
+      const item = currentItem;
+      return extractFromFileItem(
+        currentItem,
+        ${JSON.stringify(operation)},
+        String(${binaryPropertyName} ?? 'data'),
+        String(${destinationKey} ?? 'data'),
+      );
+    });
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+    }
+    static mapEmailSendNode(ctx) {
+      const params = ctx.node.parameters || {};
+      const prevVar = ctx.previousVariableName || "inputItems";
+      const fromExpr = params.fromEmail ? ExpressionParser.parse(params.fromEmail) : "undefined";
+      const toExpr = ExpressionParser.parse(params.toEmail || "");
+      const subjectExpr = ExpressionParser.parse(params.subject || "");
+      const textExpr = params.text ? ExpressionParser.parse(params.text) : "undefined";
+      const htmlExpr = params.html ? ExpressionParser.parse(params.html) : "undefined";
+      return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Send Email
     ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
       const item = currentItem;
-      const apiKey = process.env.OPENAI_API_KEY || process.env.LLM_API_KEY || '';
-      const baseUrl = process.env.LLM_BASE_URL || 'https://api.openai.com/v1';
-      const prompt = ${promptExpr};
-      const res = await fetch(\`\${baseUrl}/chat/completions\`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': \`Bearer \${apiKey}\`
-        },
-        body: JSON.stringify({
-          model: ${JSON.stringify(model)},
-          messages: [{ role: 'user', content: String(prompt) }]
-        })
+      return sendEmailItem({
+        ...( ${fromExpr} !== undefined ? { from: String(${fromExpr}) } : {}),
+        to: String(${toExpr} ?? ''),
+        subject: String(${subjectExpr} ?? ''),
+        ...( ${textExpr} !== undefined ? { text: String(${textExpr}) } : {}),
+        ...( ${htmlExpr} !== undefined ? { html: String(${htmlExpr}) } : {}),
       });
-      const data: any = await res.json();
-      const text = data?.choices?.[0]?.message?.content || '';
-      return { json: { text, model: ${JSON.stringify(model)}, usage: data?.usage } };
     }));
     item = ${ctx.variableName}[0] || { json: {} };
-    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+    }
+    static mapGoogleCalendarNode(ctx) {
+      const params = ctx.node.parameters || {};
+      const prevVar = ctx.previousVariableName || "inputItems";
+      const operation = params.operation || "getAll";
+      const calendarId = typeof params.calendar === "object" ? params.calendar?.value || "primary" : params.calendar || "primary";
+      const calExpr = ExpressionParser.parse(calendarId);
+      const eventIdExpr = params.eventId ? ExpressionParser.parse(params.eventId) : "undefined";
+      const rawSummary = params.additionalFields?.summary ?? params.summary;
+      const summaryExpr = rawSummary ? ExpressionParser.parse(rawSummary) : "undefined";
+      const startExpr = params.start ? ExpressionParser.parse(params.start) : "undefined";
+      const endExpr = params.end ? ExpressionParser.parse(params.end) : "undefined";
+      const descExpr = params.additionalFields?.description ? ExpressionParser.parse(params.additionalFields.description) : "undefined";
+      return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Google Calendar
+    ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
+      const item = currentItem;
+      return runGoogleCalendar({
+        operation: ${JSON.stringify(operation)},
+        calendarId: String(${calExpr} ?? 'primary'),
+        ...( ${eventIdExpr} !== undefined ? { eventId: String(${eventIdExpr}) } : {}),
+        ...( ${summaryExpr} !== undefined ? { summary: String(${summaryExpr}) } : {}),
+        ...( ${startExpr} !== undefined ? { start: String(${startExpr}) } : {}),
+        ...( ${endExpr} !== undefined ? { end: String(${endExpr}) } : {}),
+        ...( ${descExpr} !== undefined ? { description: String(${descExpr}) } : {}),
+      });
+    }));
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
+    }
+    static mapEvolutionApiNode(ctx) {
+      const params = ctx.node.parameters || {};
+      const prevVar = ctx.previousVariableName || "inputItems";
+      const resource = params.resource || "messages-api";
+      const operation = params.operation || "sendText";
+      const instanceExpr = params.instanceName ? ExpressionParser.parse(params.instanceName) : "undefined";
+      const remoteJidExpr = ExpressionParser.parse(params.remoteJid || params.number || "");
+      const textExpr = ExpressionParser.parse(params.messageText || params.text || params.caption || "");
+      const mediaExpr = params.media ? ExpressionParser.parse(params.media) : "undefined";
+      const messageIdExpr = params.messageId ? ExpressionParser.parse(params.messageId) : "undefined";
+      return this.wrapContinueOnError(ctx, `
+    // [Node: ${ctx.node.name}] Evolution API
+    ${ctx.variableName} = await Promise.all((${prevVar} || inputItems).map(async (currentItem: N8nItem) => {
+      const item = currentItem;
+      return runEvolutionApi({
+        resource: ${JSON.stringify(resource)},
+        operation: ${JSON.stringify(operation)},
+        ...( ${instanceExpr} !== undefined ? { instanceName: String(${instanceExpr}) } : {}),
+        remoteJid: String(${remoteJidExpr} ?? ''),
+        messageText: String(${textExpr} ?? ''),
+        ...( ${mediaExpr} !== undefined ? { mediaUrl: String(${mediaExpr}) } : {}),
+        ...( ${messageIdExpr} !== undefined ? { messageId: String(${messageIdExpr}) } : {}),
+      });
+    }));
+    item = ${ctx.variableName}[0] || { json: {} };
+    ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`);
     }
     static mapGenericNode(ctx, label) {
       const prevVar = ctx.previousVariableName || "inputItems";
@@ -2177,10 +2579,10 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
       maxTries: node.maxTries,
       waitBetweenTries: node.waitBetweenTries
     });
-    const entries = adapter.parameters.filter((name) => Object.hasOwn(node.parameters ?? {}, name)).map((name) => {
-      const value = node.parameters[name];
+    const entries = adapter.parameters.filter((name2) => Object.hasOwn(node.parameters ?? {}, name2)).map((name2) => {
+      const value = node.parameters[name2];
       const expression = value === null ? "null" : ExpressionParser.parse(value, "adapterItems[0]", "adapterItems");
-      return `[${JSON.stringify(name)}]: ${expression}`;
+      return `[${JSON.stringify(name2)}]: ${expression}`;
     });
     const name = JSON.stringify(node.name);
     const run = `{ node: ${metadata}, items: adapterItems, parameters }`;
@@ -2200,11 +2602,12 @@ ${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
   }
 
   // src/compiler/polling-code.ts
-  function emitMultiReturnPollingLoop(loop, nodes, mapNode, wrapNode) {
+  function emitMultiReturnPollingLoop(loop, nodes, mapNode, wrapNode, trackedEdges) {
     const { nodes: members, ...plan } = loop;
     const entry = nodes.get(plan.entry);
     const initial = entry.incomingConnections.find((connection) => !members.includes(connection.sourceNode));
-    const inputBatches = `ctx.getNodeOutputBatches(${JSON.stringify(initial.sourceNode)}, ${initial.outputIndex})`;
+    const trackedEntry = trackedEdges?.(entry).find((edge) => edge.source === initial.sourceNode && edge.output === initial.outputIndex);
+    const inputBatches = trackedEntry ? `appendBatches.inputs(${JSON.stringify(plan.entry)}, ${JSON.stringify([trackedEntry])}).map(batch => batch.items)` : `ctx.getNodeOutputBatches(${JSON.stringify(initial.sourceNode)}, ${initial.outputIndex})`;
     const steps = members.map((name) => {
       const node = nodes.get(name);
       const code = wrapNode(node, "true", mapNode(node, "pollingItems"));
@@ -2214,14 +2617,18 @@ ${code}    }]`;
     return `  await ctx.runMultiReturnPollingLoop(${JSON.stringify(plan)}, ${inputBatches}, [
 ${steps.join(`,
 `)}
-  ]);
+  ]${trackedEntry ? ", true" : ""});
 `;
   }
-  function emitPollingLoop(loop, nodes, mapNode, wrapNode) {
+  function emitPollingLoop(loop, nodes, mapNode, wrapNode, trackedEdges) {
     const { entry, terminalExits, repeatPort, ...runtimePlan } = loop;
     const entryNode = nodes.get(entry);
     const initial = entryNode.incomingConnections.find((connection) => !loop.nodes.includes(connection.sourceNode));
-    const inputBatches = "ctx.getNodeOutputBatches(" + JSON.stringify(initial.sourceNode) + ", " + initial.outputIndex + ")";
+    const trackedEntry = trackedEdges?.(entryNode).find((edge) => edge.source === initial.sourceNode && edge.output === initial.outputIndex);
+    const retryTarget = loop.nodes[(loop.nodes.indexOf(loop.decision) + 1) % loop.nodes.length];
+    const trackedRetry = trackedEdges?.(nodes.get(retryTarget)).find((edge) => edge.source === loop.decision && edge.output === repeatPort);
+    const runner = trackedEntry ? "appendBatches.runPollingLoop" : "ctx.runPollingLoop";
+    const inputArgs = trackedEntry ? `${JSON.stringify(trackedEntry)}, ${trackedRetry?.priority ?? 0}` : "ctx.getNodeOutputBatches(" + JSON.stringify(initial.sourceNode) + ", " + initial.outputIndex + ")";
     let body = "";
     for (const [index, name] of loop.nodes.entries()) {
       const node = nodes.get(name);
@@ -2246,7 +2653,7 @@ ${steps.join(`,
       body += "    if (ctx.getNodeOutput(" + JSON.stringify(name) + ", " + repeatPort + `)?.length) assertCanRetry();
 `;
     }
-    return "  await ctx.runPollingLoop(" + JSON.stringify(runtimePlan) + ", " + inputBatches + `, async (pollingItems, assertCanRetry) => {
+    return "  await " + runner + "(" + JSON.stringify(runtimePlan) + ", " + inputArgs + `, async (pollingItems, assertCanRetry) => {
 ` + body + `  });
 `;
   }
@@ -2265,8 +2672,8 @@ ${steps.join(`,
       }
     }
     let hasIncoming = false;
-    for (const outputs of Object.values(workflow.connections)) {
-      for (const [type, ports] of Object.entries(outputs)) {
+    for (const outputs2 of Object.values(workflow.connections)) {
+      for (const [type, ports] of Object.entries(outputs2)) {
         for (const targets of ports) {
           for (const target of targets ?? []) {
             if (target?.node !== node.name)
@@ -2284,16 +2691,26 @@ ${steps.join(`,
   // src/compiler/append-batches.ts
   function planAppendBatches(workflow) {
     const merges = new Set(workflow.executionOrder === "v1" ? workflow.nodes.filter((node) => node.type === "n8n-nodes-base.merge" && !node.disabled && (node.parameters?.mode ?? "append") === "append" && node.incomingConnections?.length).map((node) => node.name) : []);
-    const tracked = new Set;
     const nodes = new Map(workflow.nodes.map((node) => [node.name, node]));
-    const visit = (name) => {
-      if (tracked.has(name))
-        return;
-      tracked.add(name);
-      for (const edge of nodes.get(name)?.incomingConnections ?? [])
-        visit(edge.sourceNode);
-    };
-    merges.forEach(visit);
+    const tracked = new Set(merges.size ? nodes.keys() : []);
+    const waiting = new Set(merges.size ? [
+      ...merges,
+      ...workflow.nodes.filter((node) => !node.disabled && isPositionMerge(node)).map((node) => node.name)
+    ] : []);
+    const parents = [...waiting].map((name) => {
+      const ancestors = new Set([name]);
+      const visit = (node) => {
+        for (const edge of nodes.get(node)?.incomingConnections ?? []) {
+          if (!ancestors.has(edge.sourceNode)) {
+            ancestors.add(edge.sourceNode);
+            visit(edge.sourceNode);
+          }
+        }
+      };
+      visit(name);
+      ancestors.delete(name);
+      return [name, [...ancestors].filter((parent) => waiting.has(parent))];
+    });
     const edges = new Map;
     for (const [fallback, source] of workflow.orderedNodes.entries()) {
       if (!tracked.has(source.name))
@@ -2337,7 +2754,7 @@ ${steps.join(`,
         return index < 0 ? undefined : remaining.splice(index, 1)[0];
       }).filter((edge) => edge !== undefined);
     };
-    return { merges, tracked, orderedEdges };
+    return { merges, tracked, orderedEdges, parents };
   }
 
   // src/compiler/mappers/linked-llm.ts
@@ -2352,6 +2769,7 @@ ${steps.join(`,
     }],
     [prefix + "lmChatOllama", { transport: "ollama", options: { temperature: "temperature", topK: "top_k", topP: "top_p", numPredict: "num_predict" } }]
   ]);
+  var providerModelTypes = new Set([prefix + "lmChatGroq"]);
   var roles = new Map([
     ["SystemMessagePromptTemplate", "system"],
     ["HumanMessagePromptTemplate", "user"],
@@ -2379,8 +2797,10 @@ ${steps.join(`,
   function planLanguageModels(workflow) {
     const nodes = new Map(workflow.nodes.map((node) => [node.name, node]));
     const modelSubnodes = new Set(workflow.nodes.filter((node) => {
-      const main = workflow.connections[node.name]?.main;
-      return modelTypes.has(node.type) && !node.incomingConnections?.length && (main === undefined || Array.isArray(main) && !main.some((port) => port?.length));
+      const outputs = workflow.connections[node.name];
+      const main = outputs?.main;
+      const linked = Array.isArray(outputs?.[connectionType]) && outputs[connectionType].some((port) => Array.isArray(port) && port.length > 0);
+      return modelTypes.has(node.type) && !node.incomingConnections?.length && (main === undefined || Array.isArray(main) && !main.some((port) => port?.length)) && (linked || !providerModelTypes.has(node.type));
     }));
     const inputs = new Map;
     const invalid = new Set;
@@ -2515,7 +2935,7 @@ ${steps.join(`,
 ` : "";
       const jsonFileImport = wf.nodes.some((node) => node.type === convertToFileType) ? `import { convertItemsToJsonFile } from '${runtimePrefix}/convert-to-json';
 ` : "";
-      const extractFileImport = wf.nodes.some((node) => node.type === extractFromFileType) ? `import { extractBase64Items } from '${runtimePrefix}/extract-from-file';
+      const extractFileImport = wf.nodes.some((node) => node.type === extractFromFileType && !getExtractFromFileIssue(node)) ? `import { extractBase64Items } from '${runtimePrefix}/extract-from-file';
 ` : "";
       const httpRequestImport = wf.nodes.some((node) => node.type.includes("httpRequest") && (usesMultipartBody(node.parameters) || usesJsonHeaders(node.parameters) || usesFileResponse(node.parameters))) ? `import { createRequestForm, parseRequestHeaders, readFileResponse } from '${runtimePrefix}/http-request';
 ` : "";
@@ -2524,6 +2944,23 @@ ${steps.join(`,
       const stopAndErrorImport = wf.nodes.some((node) => node.type === stopAndErrorType) ? `import { createWorkflowStopError } from '${runtimePrefix}/stop-and-error';
 ` : "";
       const jsonBodyImport = wf.nodes.some((node) => node.type.includes("httpRequest") && node.parameters?.jsonBody && !usesMultipartBody(node.parameters) && ["POST", "PUT", "PATCH"].includes((node.parameters.method ?? "GET").toUpperCase())) ? `import { encodeJsonRequestBody } from '${runtimePrefix}/http-request';
+` : "";
+      const llmImport = wf.nodes.some((node) => !chains.has(node) && !modelSubnodes.has(node) && ["openAi", "lmChatOpenAi", "anthropic", "lmChatAnthropic", "googleGemini", "lmChatGoogleGemini", "groq", "lmChatGroq", "chainLlm"].some((suffix) => node.type.includes(suffix))) ? `import { runLlmCompletion } from '${runtimePrefix}/llm';
+` : "";
+      const integrationImports = new Set;
+      if (wf.nodes.some((node) => node.type === extractFromFileType && getExtractFromFileIssue(node))) {
+        integrationImports.add("extractFromFileItem");
+      }
+      if (wf.nodes.some((node) => node.type === "n8n-nodes-base.emailSend")) {
+        integrationImports.add("sendEmailItem");
+      }
+      if (wf.nodes.some((node) => node.type === "n8n-nodes-base.googleCalendar")) {
+        integrationImports.add("runGoogleCalendar");
+      }
+      if (wf.nodes.some((node) => node.type === "n8n-nodes-evolution-api.evolutionApi")) {
+        integrationImports.add("runEvolutionApi");
+      }
+      const integrationsImport = integrationImports.size > 0 ? `import { ${[...integrationImports].join(", ")} } from '${runtimePrefix}/integrations';
 ` : "";
       const httpStatusImport = wf.nodes.some((node) => node.type.includes("httpRequest")) ? `import { fetchWithStatus } from '${runtimePrefix}/http-request';
 ` : "";
@@ -2535,7 +2972,7 @@ ${steps.join(`,
       const imports = `${codeHttpRequestImport}import { WorkflowContext } from '${runtimePrefix}/workflow-context';
 import { n8n, N8nItem } from '${runtimePrefix}/n8n-helper';
 ${communityImports}import { executeSubworkflow, registerWorkflow } from '${runtimePrefix}/workflow-registry';
-${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
+${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}${llmImport}${integrationsImport}
 ${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}${legacyNames}
 ${retryImport}const DateTime = {
   now: () => ({
@@ -2552,14 +2989,14 @@ ${retryImport}const DateTime = {
       let bodyCode = `  ctx.setNodeOutput("__initial__", inputItems);
 `;
       if (appendPlan.merges.size)
-        bodyCode += `  const appendBatches = new AppendBatches(ctx);
+        bodyCode += `  const appendBatches = new AppendBatches(ctx, new Map<string, string[]>(${JSON.stringify(appendPlan.parents)}));
 `;
-      const emitNodeBlock = (node, condition, code) => {
+      const emitNodeBlock = (node, condition, code, traceInactive = true) => {
         if (wf.useCanvasOrder && (node.type !== stopAndErrorType || node.disabled)) {
           code += `
 workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
         }
-        return this.generateNodeBlock(wf.id, node, condition, code);
+        return this.generateNodeBlock(wf.id, node, condition, code, traceInactive);
       };
       const nodeVarMap = new Map;
       wf.orderedNodes.forEach((node, index) => {
@@ -2573,7 +3010,7 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
       const loops = wf.pollingLoops ?? [];
       const loopsByMember = new Map(loops.flatMap((loop) => loop.nodes.map((name) => [name, loop])));
       const terminalNames = new Set(loops.flatMap((loop) => ("terminalExits" in loop) ? loop.terminalExits.map((exit) => exit.target) : []));
-      const mapNode = (node, previousVariableName) => {
+      const mapNode = (node, previousVariableName, positionMergeRuns) => {
         const varName = nodeVarMap.get(node.name);
         if (disabledModes.get(node) === "passthrough")
           return `
@@ -2587,6 +3024,7 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
           return mapLinkedLlmChain({ node, workflowName: wf.name, variableName: varName, previousVariableName }, chains.get(node) ?? null);
         }
         return NodeMappers.mapNode({
+          positionMergeRuns,
           node,
           workflowName: wf.name,
           variableName: varName,
@@ -2615,6 +3053,10 @@ workflowItems = ctx.getNode(${JSON.stringify(node.name)}).all();`;
 ctx.setNodeOutput(${nodeName}, inputItems);`;
         bodyCode += emitNodeBlock(node, condition, nodeCode);
       });
+      if (appendPlan.merges.size)
+        bodyCode += `  await appendBatches.runPhases(async (initialAppendPass) => {
+`;
+      const phasedNodes = [];
       nonTriggers.forEach((node) => {
         const varName = nodeVarMap.get(node.name);
         declCode += `  let ${varName}: any = inputItems;
@@ -2622,13 +3064,14 @@ ctx.setNodeOutput(${nodeName}, inputItems);`;
         const loop = loopsByMember.get(node.name);
         if (loop) {
           if (node.name === loop.entry) {
-            bodyCode += "routes" in loop ? emitMultiReturnPollingLoop(loop, nodesByName, mapNode, emitNodeBlock) : emitPollingLoop(loop, nodesByName, mapNode, emitNodeBlock);
+            const trackedEdges = appendPlan.merges.size ? appendPlan.orderedEdges : undefined;
+            bodyCode += "routes" in loop ? emitMultiReturnPollingLoop(loop, nodesByName, mapNode, emitNodeBlock, trackedEdges) : emitPollingLoop(loop, nodesByName, mapNode, emitNodeBlock, trackedEdges);
           }
           return;
         }
         if (terminalNames.has(node.name))
           return;
-        let branchCheckStr = "true";
+        let branchCheckStr = appendPlan.merges.size ? "initialAppendPass" : "true";
         const incoming = node.incomingConnections ?? [];
         const runPerIncomingBatch = incoming.length > 0 && (disabledModes.get(node) === "passthrough" || communityNodes.has(node) || !node.type.includes("merge"));
         if (incoming.length > 0) {
@@ -2642,7 +3085,7 @@ ctx.setNodeOutput(${nodeName}, inputItems);`;
         let nodeCode;
         if (emitAppend) {
           const batches = `${varName}_batches`;
-          bodyCode += `  const ${batches} = appendBatches.append(
+          bodyCode += `  const ${batches} = appendBatches.append(${nodeName},
     ${JSON.stringify(appendPlan.orderedEdges(node))}
   );
 `;
@@ -2657,7 +3100,11 @@ ctx.setNodeOutput(${nodeName}, inputItems);`;
           return region && "routes" in region;
         })) {
           const edges = JSON.stringify(appendPlan.orderedEdges(node));
-          nodeCode = `await appendBatches.run(${nodeName}, appendBatches.inputs(${edges}, ${batchLookup === "getItemMatchingBatches"}), async (incomingItems) => {
+          const batches = `${varName}_batches`;
+          bodyCode += `  const ${batches} = appendBatches.inputs(${nodeName}, ${edges}, ${batchLookup === "getItemMatchingBatches"});
+`;
+          branchCheckStr = `${batches}.length > 0`;
+          nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
 ${mapNode(node, prevExpr).trim()}
 });`;
         } else if (runPerIncomingBatch) {
@@ -2672,15 +3119,34 @@ ${mapNode(node, prevExpr).trim()}
             emittedRegions.add(region.entry);
             return [`ctx.getPollingExitBatches(${JSON.stringify(region.entry)}, ${JSON.stringify(node.name)})`];
           });
-          nodeCode = `await ctx.runNodeBatches(${JSON.stringify(node.name)}, [${inputBatches.join(", ")}].flat(), async (incomingItems) => {
+          if (tracksBatches) {
+            const batches = `${varName}_batches`;
+            bodyCode += `  const ${batches} = appendBatches.inputsFromGroups(${nodeName}, [${inputBatches.join(", ")}], ${wf.orderedNodes.indexOf(node)});
+`;
+            branchCheckStr = `${batches}.length > 0`;
+            nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
 ${mapNode(node, prevExpr).trim()}
 });`;
+          } else {
+            nodeCode = `await ctx.runNodeBatches(${nodeName}, [${inputBatches.join(", ")}].flat(), async (incomingItems) => {
+${mapNode(node, prevExpr).trim()}
+});`;
+          }
         } else {
-          nodeCode = mapNode(node, prevExpr);
-          if (tracksBatches) {
-            const edges = JSON.stringify(appendPlan.orderedEdges(node));
-            nodeCode += `
+          const edges = tracksBatches ? JSON.stringify(appendPlan.orderedEdges(node)) : undefined;
+          if (edges && isPositionMerge(node)) {
+            const runs = `${varName}_runs`;
+            bodyCode += `  const ${runs} = appendBatches.mergeInputs(${nodeName}, ${edges});
+`;
+            branchCheckStr = `${runs}.length > 0`;
+            nodeCode = mapNode(node, prevExpr, runs);
+          } else {
+            nodeCode = mapNode(node, prevExpr);
+            if (edges) {
+              branchCheckStr = `appendBatches.hasNewInputs(${nodeName}, ${edges})`;
+              nodeCode += `
 appendBatches.recordMergedOutput(${nodeName}, ${edges});`;
+            }
           }
         }
         const ancestorTriggers = node.ancestorTriggers ?? [];
@@ -2690,8 +3156,20 @@ appendBatches.recordMergedOutput(${nodeName}, ${edges});`;
         } else if (hasEventTrigger) {
           branchCheckStr = `entryNode === undefined && ${branchCheckStr}`;
         }
-        bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode);
+        bodyCode += emitNodeBlock(node, branchCheckStr, nodeCode, !appendPlan.merges.size);
+        if (appendPlan.merges.size)
+          phasedNodes.push(node);
       });
+      if (appendPlan.merges.size) {
+        bodyCode += `  });
+`;
+        for (const node of phasedNodes) {
+          const name = JSON.stringify(node.name);
+          const traceArgs = [wf.id, node.id || node.name, node.name].map((value) => JSON.stringify(value)).join(", ");
+          bodyCode += `  if (!ctx.hasExecutedNode(${name})) ctx.skipNodeTrace(${traceArgs});
+`;
+        }
+      }
       const inactiveNodes = new Set;
       for (const node of wf.orderedNodes) {
         const incoming = node.incomingConnections ?? [];
@@ -2726,7 +3204,7 @@ ${bodyCode}
 registerWorkflow(${JSON.stringify(keys)}, ${functionName});
 `;
     }
-    static generateNodeBlock(workflowId, node, condition, nodeCode) {
+    static generateNodeBlock(workflowId, node, condition, nodeCode, emitSkipTrace = true) {
       const traceArgs = [workflowId, node.id || node.name, node.name].map((value) => JSON.stringify(value)).join(", ");
       const body = nodeCode.trim();
       return `  if (${condition}) {
@@ -2738,9 +3216,9 @@ registerWorkflow(${JSON.stringify(keys)}, ${functionName});
       throw error;
     }
     finishTrace?.('completed');
-  } else {
+  }${emitSkipTrace ? ` else {
     ctx.skipNodeTrace(${traceArgs});
-  }
+  }` : ""}
 `;
     }
   }

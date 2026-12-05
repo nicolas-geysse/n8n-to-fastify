@@ -16,6 +16,8 @@ const modelTypes = new Map<string, { transport: ModelTransport; options: Record<
   }],
   [prefix + 'lmChatOllama', { transport: 'ollama', options: { temperature: 'temperature', topK: 'top_k', topP: 'top_p', numPredict: 'num_predict' } }],
 ]);
+// Model types that the native provider runtime can also execute as standalone nodes.
+const providerModelTypes = new Set([prefix + 'lmChatGroq']);
 const roles = new Map([
   ['SystemMessagePromptTemplate', 'system'],
   ['HumanMessagePromptTemplate', 'user'],
@@ -63,10 +65,16 @@ function supportsChain(node: N8nNode): boolean {
 
 export function planLanguageModels(workflow: ParsedWorkflow) {
   const nodes = new Map(workflow.nodes.map(node => [node.name, node]));
+  // A model node is a sub-node when it feeds a chain or has no executable provider mapping.
+  // An unconnected Groq chat model keeps the native provider path.
   const modelSubnodes = new Set(workflow.nodes.filter(node => {
-    const main = workflow.connections[node.name]?.main;
+    const outputs = workflow.connections[node.name];
+    const main = outputs?.main;
+    const linked = Array.isArray(outputs?.[connectionType]) &&
+      outputs[connectionType].some((port: unknown) => Array.isArray(port) && port.length > 0);
     return modelTypes.has(node.type) && !node.incomingConnections?.length &&
-      (main === undefined || (Array.isArray(main) && !main.some(port => port?.length)));
+      (main === undefined || (Array.isArray(main) && !main.some(port => port?.length))) &&
+      (linked || !providerModelTypes.has(node.type));
   }));
   const inputs = new Map<N8nNode, Map<number, Model>>();
   const invalid = new Set<N8nNode>();

@@ -48,9 +48,36 @@ const supportedNodeTypes = new Set([
     'postgres',
     'wait',
     'noOp',
+    'manualTrigger',
+    'cron',
+    'scheduleTrigger',
+    'emailSend',
+    'googleCalendar',
+    'splitInBatches',
   ].map(type => `n8n-nodes-base.${type}`),
-  ...['openAi', 'googleGemini', 'chainLlm'].map(type => `@n8n/n8n-nodes-langchain.${type}`),
+  'n8n-nodes-evolution-api.evolutionApi',
+  ...['openAi', 'lmChatOpenAi', 'anthropic', 'lmChatAnthropic', 'googleGemini', 'lmChatGoogleGemini', 'groq', 'lmChatGroq', 'chainLlm'].map(
+    type => `@n8n/n8n-nodes-langchain.${type}`,
+  ),
 ]);
+
+// Provider and integration nodes whose upstream mappers implement continueRegularOutput and continueErrorOutput.
+const continueOnErrorActionTypes = [
+  'n8n-nodes-base.postgres',
+  'n8n-nodes-base.extractFromFile',
+  'n8n-nodes-base.emailSend',
+  'n8n-nodes-base.googleCalendar',
+  'n8n-nodes-evolution-api.evolutionApi',
+  'openAi',
+  'lmChatOpenAi',
+  'anthropic',
+  'lmChatAnthropic',
+  'googleGemini',
+  'lmChatGoogleGemini',
+  'groq',
+  'lmChatGroq',
+  'chainLlm',
+];
 
 export function getCompatibilityIssues(workflow: ParsedWorkflow, adapters: readonly CommunityAdapter[] = []): string[] {
   const issues: string[] = [];
@@ -85,8 +112,10 @@ export function getCompatibilityIssues(workflow: ParsedWorkflow, adapters: reado
       else report(node.name, `no community adapter for ${JSON.stringify(node.type)} at typeVersion ${node.typeVersion}`);
       continue;
     }
-    if (!adapter && node.retryOnFail === true && !usesNodeRetry(node, Boolean(chains.get(node)))) {
-      report(node.name, 'Retry On Fail is unsupported for this node configuration');
+    // A Basic LLM Chain with model connections retries only through the linked-model path.
+    const retrySupported = chains.has(node) ? Boolean(chains.get(node)) : usesNodeRetry(node);
+    if (!adapter && node.retryOnFail === true && !retrySupported) {
+      report(node.name, 'Retry On Fail is unsupported for this node configuration; retryOnFail is only supported for HTTP Request and S3 Download nodes, JavaScript Code nodes running once for all items, linked Basic LLM Chains, and native LLM provider nodes');
     }
     if (adapter && node.retryOnFail === true && !adapter.handlesRetries) {
       report(node.name, 'the community adapter does not handle Retry On Fail');
@@ -102,7 +131,11 @@ export function getCompatibilityIssues(workflow: ParsedWorkflow, adapters: reado
     if (node.continueOnFail) {
       report(node.name, 'legacy continueOnFail is ignored');
     }
-    if (node.onError && node.onError !== 'stopWorkflow' &&
+    // Linked Basic LLM Chains and Base64 Extract From File use mappers without continue-on-error support.
+    const continuesProviderAction = (node.onError === 'continueRegularOutput' || node.onError === 'continueErrorOutput') &&
+      !chains.has(node) && !(node.type === extractFromFileType && !getExtractFromFileIssue(node)) &&
+      continueOnErrorActionTypes.some(type => node.type === type || node.type.includes(type));
+    if (node.onError && node.onError !== 'stopWorkflow' && !continuesProviderAction &&
         !continuesSwitchOnRegularOutput(node) && !continuesCodeOnRegularOutput(node) && !continuesHttpOnRegularOutput(node) && !continuesHttpOnErrorOutput(node)) {
       report(node.name, 'the configured onError behavior is ignored');
     }
@@ -142,9 +175,10 @@ export function getCompatibilityIssues(workflow: ParsedWorkflow, adapters: reado
       const issue = getConvertToFileIssue(node);
       if (issue) report(node.name, issue);
     }
-    if (node.type === extractFromFileType) {
-      const issue = getExtractFromFileIssue(node);
-      if (issue) report(node.name, issue);
+    // Base64 extraction keeps the dedicated mapper; the integrations runtime implements JSON and text extraction.
+    if (node.type === extractFromFileType && getExtractFromFileIssue(node) &&
+        !['binaryToPropery', 'binaryToProperty', 'fromJson', 'text'].includes(params.operation ?? 'binaryToPropery')) {
+      report(node.name, 'Extract From File supports Move File to Base64 String, Extract From JSON, and Extract From Text File');
     }
     if (node.type === s3NodeType) {
       const issue = getS3DownloadIssue(node);

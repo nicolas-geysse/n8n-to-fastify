@@ -61,6 +61,37 @@ test('Filter 2.2 keeps and discards individual items in input order', async () =
   });
 });
 
+test.each([
+  ['true', ['text-true', 'one', 'fallback']],
+  ['false', ['text-false', 'zero', 'missing']],
+  ['equals', ['text-false', 'zero']],
+] as const)('Filter 2.2 applies loose boolean conversion for %s per item', async (operation, kept) => {
+  const conditions = {
+    options: { version: 2, typeValidation: 'loose' },
+    conditions: [{
+      leftValue: '={{ $json.flag }}',
+      rightValue: 'FALSE',
+      operator: { type: 'boolean', operation },
+    }],
+  };
+  const input = [
+    { id: 'text-true', flag: 'TRUE' },
+    { id: 'text-false', flag: 'false' },
+    { id: 'one', flag: 1 },
+    { id: 'zero', flag: '0' },
+    { id: 'fallback', flag: 'other' },
+    { id: 'missing', flag: null },
+  ];
+  await withGeneratedWorkflow('filter', 2.2, { conditions }, async run => {
+    const { context } = await run(input.map(json => ({ json })));
+    const keptIds: readonly string[] = kept;
+    expect(ids(context.getNode('Output 0').all())).toEqual(keptIds);
+    expect(ids(context.getNode('Output 1').all())).toEqual(
+      input.filter(({ id }) => !keptIds.includes(id)).map(({ id }) => id),
+    );
+  });
+});
+
 test('IF 2.2 routes each item to its true or false output and skips empty outputs', async () => {
   const conditions = { conditions: [
     { leftValue: '={{ $json.ready }}', operator: { type: 'boolean', operation: 'true' } },
@@ -82,6 +113,62 @@ test('IF 2.2 routes each item to its true or false output and skips empty output
     expect(empty.context.hasExecutedNode('Output 0')).toBe(false);
     expect(empty.context.hasExecutedNode('Output 1')).toBe(false);
   });
+});
+
+test('Code nodes can distinguish skipped nodes from nodes that ran without output', async () => {
+  const conditions = { conditions: [
+    { leftValue: '={{ $json.ready }}', operator: { type: 'boolean', operation: 'true' } },
+  ] };
+  const target = (node: string) => ({ node, type: 'main', index: 0 });
+  const graph = {
+    nodes: [{
+      name: 'Empty',
+      type: 'n8n-nodes-base.code',
+      parameters: { jsCode: 'return [];' },
+    }, {
+      name: 'Skipped',
+      type: 'n8n-nodes-base.code',
+      parameters: { jsCode: 'return $input.all();' },
+    }, {
+      name: 'Inspect',
+      type: 'n8n-nodes-base.code',
+      parameters: { jsCode: `
+        const empty = $('Empty');
+        const skipped = $("Skipped");
+        return [{ json: {
+          emptyExecuted: $('Empty').isExecuted,
+          skippedExecuted: skipped.isExecuted,
+          decisionExecuted: $('Decision').isExecuted,
+          emptyItems: empty.all(),
+          skippedItems: skipped.all(),
+          skippedFirst: $('Skipped').first().json,
+          skippedItem: $('Skipped').item.json,
+          decisionItems: $('Decision').all().length,
+          decisionFirst: $('Decision').first().json.ready,
+          decisionItem: $('Decision').item.json.ready,
+        } }];
+      ` },
+    }],
+    connections: {
+      Decision: { main: [[target('Inspect'), target('Empty')], [target('Skipped')]] },
+    },
+  };
+
+  await withGeneratedWorkflow('if', 2.2, { conditions }, async run => {
+    const { context } = await run([{ json: { ready: true } }]);
+    expect(context.getNode('Inspect').first()?.json).toEqual({
+      emptyExecuted: true,
+      skippedExecuted: false,
+      decisionExecuted: true,
+      emptyItems: [],
+      skippedItems: [],
+      skippedFirst: {},
+      skippedItem: {},
+      decisionItems: 1,
+      decisionFirst: true,
+      decisionItem: true,
+    });
+  }, graph);
 });
 
 const rules = { values: [
