@@ -16,12 +16,12 @@ import { usesNodeRetry, withNodeRetry } from './node-retry';
 import { continuesHttpOnErrorOutput, continuesHttpOnRegularOutput, generateMultipartBody, getMultipartIssue, usesFileResponse, usesJsonHeaders, usesMultipartBody } from './http-request';
 
 export interface NodeMapperContext {
+  positionMergeRuns?: string;
   node: N8nNode;
   workflowName: string;
   variableName: string;
   previousVariableName?: string;
   legacyNodePorts?: Array<[string, number]>;
-  positionMergeRuns?: string;
 }
 
 /**
@@ -69,11 +69,13 @@ export class NodeMappers {
     }
 
     if (type.includes('filter')) {
-      return this.mapFilterNode(ctx);
+      return ctx.node.typeVersion >= 2
+        ? this.mapConditionOutputs(ctx, 'Filter')
+        : this.mapFilterNode(ctx);
     }
 
     if (type.includes('if')) {
-      return this.mapIfNode(ctx);
+      return this.mapConditionOutputs(ctx, 'Conditional Branch (IF)');
     }
 
     if (type.includes('switch')) {
@@ -157,26 +159,26 @@ export class NodeMappers {
     const rawCode = params.jsCode || params.functionCode || 'return $input.all();';
     const prevVar = ctx.previousVariableName || 'inputItems';
     const legacyBinding = ctx.legacyNodePorts
-      ? `      const $node = createLegacyNodeReferences(ctx, workflowNodeNames, ${JSON.stringify(ctx.legacyNodePorts)});\n`
+      ? `      const $node = createLegacyNodeReferences(ctx, legacyNodeNames, ${JSON.stringify(ctx.legacyNodePorts)});\n`
       : '';
-
-    const itemMatching = usesCodeItemMatching(ctx.node);
-    const nodeLookupBinding = (usesCodeNodeLookups(ctx.node) || itemMatching) ? `      const $ = (name: string) => {
-        if (!workflowNodeNames.has(name)) throw new Error("Referenced node doesn't exist");
-        const target = ctx.getNode(name);
-        return {
-          get params() { return readNodeParameters(name); },
-          first: () => target.first() ?? { json: {} },
-          item: target.item ?? { json: {} },
-          all: target.all,${itemMatching ? `\n          itemMatching: (index: number) => ctx.getLinkedItem(name, currentItems, index),` : ''}
-        };
-      };\n` : '';
 
     const legacyItemsBinding = /\$items\b/.test(rawCode)
       ? `      const $items = (nodeName?: string, outputIndex = 0, runIndex = -1) => nodeName === undefined
         ? currentItems
         : ctx.getNodeRunItems(nodeName, outputIndex, runIndex);\n`
       : '';
+
+    const nodeLookupBinding = usesCodeNodeLookups(ctx.node) ? `      const $ = (name: string) => {
+        if (!legacyNodeNames.has(name)) throw new Error("Referenced node doesn't exist");
+        const target = ctx.getNode(name);
+        return {
+          get isExecuted() { return target.isExecuted; },
+          first: () => target.first() ?? { json: {} },
+          item: target.item ?? { json: {} },
+          all: target.all,${usesCodeItemMatching(ctx.node) ? `
+          itemMatching: (index: number) => ctx.getLinkedItem(name, currentItems, index),` : ''}
+        };
+      };\n` : '';
 
     // Rewrite n8n sandbox globals to local runtime bindings
     const transformedCode = rawCode
@@ -193,22 +195,27 @@ export class NodeMappers {
       };\n` : '';
     const itemsBinding = /\bitems\b/.test(rawCode) ? '      const items = currentItems;\n' : '';
     // Bind the sandbox receiver so direct and detached helper calls both work.
-    // Keep the user's code indentation unchanged, including multiline template literals.
-    const operation = `(async () => {
-      const currentItems = ${prevVar} || inputItems;
-${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}
+    const runCode = `
 ${legacyItemsBinding}      const result = await (async function (this: { helpers: { httpRequest: typeof codeHttpRequest } }) {
         ${transformedCode}
       }).call({ helpers: { httpRequest: codeHttpRequest } });
-      return n8n.normalizeItems(result);
+      return n8n.normalizeItems(result);`;
+    // Keep the user's code indentation unchanged, including multiline template literals.
+    const execution = continuesCodeOnRegularOutput(ctx.node)
+      ? `
+      try {${runCode}
+      } catch (error) {
+        return [{ json: { error: error instanceof Error ? error.message : String(error) } }];
+      }`
+      : runCode;
+
+    const operation = `(async () => {
+      const currentItems = ${prevVar} || inputItems;
+${legacyBinding}${nodeLookupBinding}${inputBinding}${itemsBinding}${execution}
     })()`;
-    const execution = withNodeRetry(ctx.node, operation);
-    const output = continuesCodeOnRegularOutput(ctx.node)
-      ? `${execution}.catch((error: unknown) => [{ json: { error: error instanceof Error ? error.message : String(error) } }])`
-      : execution;
     return `
     // [Node: ${ctx.node.name}] Code Execution
-    ${ctx.variableName} = await ${output};
+    ${ctx.variableName} = await ${withNodeRetry(ctx.node, operation)};
     item = ${ctx.variableName}[0] || { json: {} };
     ctx.setNodeOutput(${JSON.stringify(ctx.node.name)}, ${ctx.variableName});`;
   }
@@ -379,12 +386,12 @@ ${legacyItemsBinding}      const result = await (async function (this: { helpers
     }`;
   }
 
-  private static mapIfNode(ctx: NodeMapperContext): string {
+  private static mapConditionOutputs(ctx: NodeMapperContext, label: string): string {
     const prevVar = ctx.previousVariableName || 'inputItems';
     const conditionExpr = this.parseConditions(ctx.node.parameters?.conditions);
 
     return `
-    // [Node: ${ctx.node.name}] Conditional Branch (IF)
+    // [Node: ${ctx.node.name}] ${label}
     ${ctx.variableName} = ${prevVar} || inputItems;
     {
       const firstInputItem: N8nItem | undefined = ${ctx.variableName}[0];
@@ -506,7 +513,7 @@ ${legacyItemsBinding}      const result = await (async function (this: { helpers
     const multipart = usesMultipartBody(params);
     const jsonHeaders = usesJsonHeaders(params);
     const legacyBinding = (index: string): string => ctx.legacyNodePorts
-      ? `const $node = createLegacyNodeReferences(ctx, workflowNodeNames, ${JSON.stringify(ctx.legacyNodePorts)}, ${index}, batch);`
+      ? `const $node = createLegacyNodeReferences(ctx, legacyNodeNames, ${JSON.stringify(ctx.legacyNodePorts)}, ${index}, batch);`
       : '';
 
     // HTTP Request v1/v2 serialized Never Error as Ignore Response Code.

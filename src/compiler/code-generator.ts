@@ -53,7 +53,7 @@ export class CodeGenerator {
       ? `import { mergeByPosition } from '${runtimePrefix}/position-merge';\n`
       : '';
     const adapterExecutors = new Set([...communityNodes.values()].map(adapter =>
-      (adapter.outputCount ?? 1) > 1 ? 'executeCommunityAdapterPorts' : 'executeCommunityAdapter'
+      adapter.outputCount > 1 ? 'executeCommunityAdapterPorts' : 'executeCommunityAdapter'
     ));
     const communityImports = communityNodes.size > 0 ? [
       `import { ${[...adapterExecutors].join(', ')} } from '${runtimePrefix}/community-adapter';`,
@@ -73,6 +73,9 @@ export class CodeGenerator {
     const retryNodes = wf.nodes.filter(node => !node.disabled && usesNodeRetry(node, Boolean(chains.get(node))));
     const retryImport = retryNodes.length > 0
       ? `import { runWithNodeRetry${retryNodes.some(node => node.type === 'n8n-nodes-base.httpRequest') ? ', settleRetryRequests' : ''} } from '${runtimePrefix}/node-retry';\n`
+      : '';
+    const legacyNames = legacyNodes.size > 0 || wf.nodes.some(usesCodeNodeLookups)
+      ? `const legacyNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map(node => node.name))});\n`
       : '';
     const nodesByName = new Map(wf.nodes.map(node => [node.name, node]));
     const batchLookup = wf.nodes.some(node => !node.disabled && usesCodeItemMatching(node))
@@ -124,7 +127,7 @@ export class CodeGenerator {
 import { n8n, N8nItem } from '${runtimePrefix}/n8n-helper';
 ${communityImports}import { executeSubworkflow, registerWorkflow } from '${runtimePrefix}/workflow-registry';
 ${appendImport}${httpStatusImport}${positionMergeImport}${legacyImport}${rawFieldsImport}${rabbitMqImport}${s3Import}${compressionImport}${jsonFileImport}${httpRequestImport}${waitImport}${stopAndErrorImport}
-${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}
+${httpTimeoutImport}${jsonBodyImport}${extractFileImport}${linkedLlmImport}${legacyNames}
 ${retryImport}const DateTime = {
   now: () => ({
     toString: () => new Date().toISOString(),
@@ -138,6 +141,7 @@ ${retryImport}const DateTime = {
     let bodyCode = '  ctx.setNodeOutput("__initial__", inputItems);\n';
 
     if (appendPlan.merges.size) bodyCode += `  const appendBatches = new AppendBatches(ctx, new Map<string, string[]>(${JSON.stringify(appendPlan.parents)}));\n`;
+
     const emitNodeBlock = (node: N8nNode, condition: string, code: string, traceInactive = true) => {
       // Record the result in this invocation, even when the execution context is shared.
       if (wf.useCanvasOrder && (node.type !== stopAndErrorType || node.disabled)) {
@@ -161,7 +165,6 @@ ${retryImport}const DateTime = {
     const loops = wf.pollingLoops ?? [];
     const loopsByMember = new Map(loops.flatMap(loop => loop.nodes.map(name => [name, loop] as const)));
     const terminalNames = new Set(loops.flatMap(loop => 'terminalExits' in loop ? loop.terminalExits.map(exit => exit.target) : []));
-    let needsNodeParameters = false;
     const mapNode = (node: N8nNode, previousVariableName: string, positionMergeRuns?: string) => {
       const varName = nodeVarMap.get(node.name)!;
       if (disabledModes.get(node) === 'passthrough') return `
@@ -173,13 +176,12 @@ ${retryImport}const DateTime = {
       if (chains.has(node)) {
         return mapLinkedLlmChain({ node, workflowName: wf.name, variableName: varName, previousVariableName }, chains.get(node) ?? null);
       }
-      needsNodeParameters ||= usesCodeNodeLookups(node) || usesCodeItemMatching(node);
       return NodeMappers.mapNode({
+        positionMergeRuns,
         node,
         workflowName: wf.name,
         variableName: varName,
         previousVariableName,
-        positionMergeRuns,
         legacyNodePorts: legacyNodes.has(node) ? collectLegacyNodePorts(node, nodesByName) : undefined,
       });
     };
@@ -233,12 +235,12 @@ ${retryImport}const DateTime = {
         branchCheckStr = `(${branchChecks.join(' || ')})`;
       }
 
-      const isAppend = appendPlan.merges.has(node.name);
-      const tracksBatches = appendPlan.tracked.has(node.name) && incoming.length > 0;
-      const nodeName = JSON.stringify(node.name);
       const prevExpr = runPerIncomingBatch ? 'incomingItems' : 'inputItems';
+      const nodeName = JSON.stringify(node.name);
+      const emitAppend = appendPlan.merges.has(node.name);
+      const tracksBatches = appendPlan.tracked.has(node.name) && incoming.length > 0;
       let nodeCode: string;
-      if (isAppend) {
+      if (emitAppend) {
         const batches = `${varName}_batches`;
         bodyCode += `  const ${batches} = appendBatches.append(${nodeName},
     ${JSON.stringify(appendPlan.orderedEdges(node))}
@@ -249,8 +251,8 @@ ${retryImport}const DateTime = {
   item = ${varName}[0] || { json: {} };
   ctx.setNodeOutput(${nodeName}, ${varName});
 });`;
-      } else if (tracksBatches && runPerIncomingBatch && !incoming.some(connection => {
-        const region = loopsByMember.get(connection.sourceNode);
+      } else if (tracksBatches && runPerIncomingBatch && !incoming.some(conn => {
+        const region = loopsByMember.get(conn.sourceNode);
         return region && 'routes' in region;
       })) {
         const edges = JSON.stringify(appendPlan.orderedEdges(node));
@@ -271,17 +273,17 @@ ${mapNode(node, prevExpr).trim()}
           emittedRegions.add(region.entry);
           return [`ctx.getPollingExitBatches(${JSON.stringify(region.entry)}, ${JSON.stringify(node.name)})`];
         });
-        const mapper = mapNode(node, prevExpr).trim();
+        // Keep the mapper body's original indentation, including multiline literals.
         if (tracksBatches) {
           const batches = `${varName}_batches`;
           bodyCode += `  const ${batches} = appendBatches.inputsFromGroups(${nodeName}, [${inputBatches.join(', ')}], ${wf.orderedNodes.indexOf(node)});\n`;
           branchCheckStr = `${batches}.length > 0`;
           nodeCode = `await appendBatches.run(${nodeName}, ${batches}, async (incomingItems) => {
-${mapper}
+${mapNode(node, prevExpr).trim()}
 });`;
         } else {
           nodeCode = `await ctx.runNodeBatches(${nodeName}, [${inputBatches.join(', ')}].flat(), async (incomingItems) => {
-${mapper}
+${mapNode(node, prevExpr).trim()}
 });`;
         }
       } else {
@@ -338,34 +340,28 @@ ${mapper}
       ? `(ctx.getNode(${JSON.stringify(lastNodeName)})?.all() || [{ json: item.json }])`
       : `inputItems`;
 
-    const workflowNodeNames = legacyNodes.size > 0 || needsNodeParameters
-      ? `const workflowNodeNames = new Set<string>(${JSON.stringify(wf.nodes.map(node => node.name))});\n`
-      : '';
-    // A dynamic lookup can reference any exported node, including a skipped one.
-    // Parse on first access so each invocation gets its own parameter objects.
-    const parametersJson = needsNodeParameters
-      ? JSON.stringify(wf.nodes.map(node => [node.name, node.parameters ?? {}]))
-      : '';
-    const parameterLookup = parametersJson && `  let nodeParameters: Map<string, Record<string, any>> | undefined;
-  const readNodeParameters = (name: string) => {
-    nodeParameters ??= new Map(JSON.parse(${JSON.stringify(parametersJson)}));
-    return nodeParameters.get(name)!;
-  };
-`;
     const keys = Array.from(new Set([wf.id, wf.name, wf.fileName])).filter(Boolean);
 
-    return `${httpContinuationImport}${httpErrorOutputImport}${imports}${workflowNodeNames}
+    // Leave generated node code unindented inside the try to preserve multiline literals.
+    return `${httpContinuationImport}${httpErrorOutputImport}${imports}
 export async function ${functionName}(
   inputItems: N8nItem[] = [{ json: {} }],
   parentCtx?: WorkflowContext,
   entryNode?: string
 ): Promise<{ items: N8nItem[]; context: WorkflowContext }> {
   const ctx = parentCtx || new WorkflowContext();
+  const finishExecutionTrace = ctx.startExecutionTrace(${JSON.stringify(wf.id)});
+  try {
   const $env = process.env;
-${parameterLookup}${declCode}
+${declCode}
 ${bodyCode}
   const finalItems = ${returnItemsExpr};
+  finishExecutionTrace?.('completed');
   return { items: finalItems, context: ctx };
+  } catch (error) {
+    finishExecutionTrace?.('error', error);
+    throw error;
+  }
 }
 
 registerWorkflow(${JSON.stringify(keys)}, ${functionName});

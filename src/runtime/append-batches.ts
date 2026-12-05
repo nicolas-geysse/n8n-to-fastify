@@ -117,10 +117,8 @@ export class AppendBatches {
     return groups.flatMap((batches, source) => {
       const offset = offsets[source] ?? 0;
       offsets[source] = batches.length;
-      return batches.slice(offset)
-        .filter(items => items.length > 0)
-        .map((items, index) => ({ items, order: [this.phase, fallback, source, offset + index] }));
-    });
+      return batches.slice(offset).map((items, index) => ({ items, order: [this.phase, fallback, source, offset + index] }));
+    }).filter(batch => batch.items.length > 0);
   }
 
   private deliveries(node: string, edges: BatchEdge[]): Delivery[] {

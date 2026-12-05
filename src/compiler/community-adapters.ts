@@ -8,7 +8,7 @@ export interface CommunityAdapter {
   fileName: string;
   parameters: string[];
   handlesRetries: boolean;
-  outputCount?: number;
+  outputCount: number;
 }
 
 export function selectCommunityAdapters<T extends CommunityAdapter>(workflow: ParsedWorkflow, adapters: readonly T[]) {
@@ -33,9 +33,8 @@ export function mapCommunityNode(node: N8nNode, adapter: CommunityAdapter, outpu
   });
   const name = JSON.stringify(node.name);
   const run = `{ node: ${metadata}, items: adapterItems, parameters }`;
-  const outputCount = adapter.outputCount ?? 1;
-  const publish = outputCount > 1
-    ? `const ports = await executeCommunityAdapterPorts(${adapter.binding}, ${run}, ${outputCount});
+  const publish = adapter.outputCount > 1
+    ? `const ports = await executeCommunityAdapterPorts(${adapter.binding}, ${run}, ${adapter.outputCount});
     ${output} = ports.flat();
     ctx.setNodeOutputs(${name}, ports.entries(), ${output});`
     : `${output} = await executeCommunityAdapter(${adapter.binding}, ${run});

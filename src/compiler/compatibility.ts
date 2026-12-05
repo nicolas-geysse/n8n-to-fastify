@@ -92,20 +92,18 @@ export function getCompatibilityIssues(workflow: ParsedWorkflow, adapters: reado
       report(node.name, 'the community adapter does not handle Retry On Fail');
     }
     const mainOutputs: unknown = workflow.connections[node.name]?.main;
-    const outputCount = adapter?.outputCount ?? 1;
-    if (adapter && Array.isArray(mainOutputs) && mainOutputs.slice(outputCount).some((targets: unknown) =>
+    if (adapter && Array.isArray(mainOutputs) && mainOutputs.slice(adapter.outputCount).some((targets: unknown) =>
       Array.isArray(targets) && targets.length > 0
     )) {
-      report(node.name, outputCount === 1
+      report(node.name, adapter.outputCount === 1
         ? 'community adapters support only main output 0'
-        : `community adapter supports main outputs 0 through ${outputCount - 1}`);
+        : `community adapter supports main outputs 0 through ${adapter.outputCount - 1}`);
     }
     if (node.continueOnFail) {
       report(node.name, 'legacy continueOnFail is ignored');
     }
     if (node.onError && node.onError !== 'stopWorkflow' &&
-        !continuesCodeOnRegularOutput(node) && !continuesSwitchOnRegularOutput(node) &&
-        !continuesHttpOnRegularOutput(node) && !continuesHttpOnErrorOutput(node)) {
+        !continuesSwitchOnRegularOutput(node) && !continuesCodeOnRegularOutput(node) && !continuesHttpOnRegularOutput(node) && !continuesHttpOnErrorOutput(node)) {
       report(node.name, 'the configured onError behavior is ignored');
     }
     if (node.type === rabbitMqPublisherType) {

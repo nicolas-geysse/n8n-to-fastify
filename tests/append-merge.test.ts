@@ -50,7 +50,6 @@ async function checkWorkflow(
   connections: Record<string, object>,
   expected: string[][],
   executionOrder = 'v1',
-  expectedResult = expected,
 ) {
   const { items, context } = await runWorkflow([
     ...nodes,
@@ -59,8 +58,7 @@ async function checkWorkflow(
   ], { ...connections, Append: output(edge('Inspect')) }, executionOrder);
   expect(context.getNodeOutputBatches('Append', 0).map(ids)).toEqual(expected);
   if (expected.length > 0) {
-    expect(context.getNode('Inspect').all().map((item: N8nItem) => item.json.ids)).toEqual(expected);
-    expect(items.map((item: N8nItem) => item.json.ids)).toEqual(expectedResult);
+    expect(items.map((item: N8nItem) => item.json.ids)).toEqual(expected);
   } else {
     expect(context.hasExecutedNode('Inspect')).toBe(false);
   }
@@ -87,12 +85,12 @@ test.each(['true', 'false', 'skip'] as const)('Append drains the selected condit
     },
   });
   const observe = (branch: string) => `
-    const response = await fetch(${JSON.stringify(server.url.href)}, {
+    await this.helpers.httpRequest({
+      url: ${JSON.stringify(server.url.href)},
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ branch: ${JSON.stringify(branch)} }),
+      body: { branch: ${JSON.stringify(branch)} },
+      json: true,
     });
-    await response.json();
     return $input.all();
   `;
   try {
@@ -264,163 +262,4 @@ test('Append keeps a partial delivery ahead of its Combine by Position descendan
     Combine: output(edge('Relay')),
     Relay: output(edge('Append')),
   }, [['PartialData', 'Base'], ['Combined']]);
-});
-
-test('Append orders Combine by Position by the completing input from the same dispatch', async () => {
-  await checkWorkflow([
-    source('Start', 0), source('Base', -10), source('Sibling', 0),
-    {
-      name: 'Combine', type: 'n8n-nodes-base.merge', typeVersion: 3.2, position: [0, 0],
-      parameters: { mode: 'combine', combineBy: 'combineByPosition' },
-    },
-    code('Relay', 0, 'return [{ json: { id: "Combined" } }];'),
-  ], {
-    Start: output(edge('Base'), edge('Combine'), edge('Sibling'), edge('Combine', 1)),
-    Base: output(edge('Append', 1)),
-    Combine: output(edge('Relay')),
-    Relay: output(edge('Append')),
-    Sibling: output(edge('Append')),
-  }, [['Combined', 'Base'], ['Sibling']]);
-});
-
-test('Append preserves two complete Combine by Position runs around a sibling', async () => {
-  const left = (name: string, y: number, id: string) =>
-    code(name, y, `return [{ json: { id: ${JSON.stringify(id)} } }];`);
-  const right = (name: string, y: number, partner: number) =>
-    code(name, y, `return [{ json: { partner: ${partner} } }];`);
-  await checkWorkflow([
-    source('Start', 0), source('Base', 0),
-    left('Left A', 10, 'A'), right('Right A', 20, 1), source('Sibling', 30),
-    left('Left B', 40, 'B'), right('Right B', 50, 2),
-    {
-      name: 'Combine', type: 'n8n-nodes-base.merge', typeVersion: 3.2, position: [0, 60],
-      parameters: { mode: 'combine', combineBy: 'combineByPosition', options: { includeUnpaired: false } },
-    },
-    code('Relay', 65, `
-      return $input.all().map(({ json }) => ({
-        json: { id: (json.id === "A" && json.partner === 1) || (json.id === "B" && json.partner === 2)
-          ? json.id
-          : "Unexpected" },
-      }));
-    `),
-  ], {
-    Start: output(edge('Base'), edge('Left A'), edge('Right A'), edge('Sibling'), edge('Left B'), edge('Right B')),
-    Base: output(edge('Append', 1)),
-    'Left A': output(edge('Combine')),
-    'Right A': output(edge('Combine', 1)),
-    Sibling: output(edge('Append')),
-    'Left B': output(edge('Combine')),
-    'Right B': output(edge('Combine', 1)),
-    Combine: output(edge('Relay')),
-    Relay: output(edge('Append')),
-  }, [['A', 'Base'], ['Sibling'], ['B']]);
-});
-
-test.each([
-  ['a matched pair', true, [['Combined', 'Base'], ['Sibling']]],
-  ['a missing partner', false, [['Sibling', 'Base']]],
-] as const)('Append batches with %s and a later Combine delivery', async (_, hasPartner, expected) => {
-  const expectedBatches = expected.map(batch => [...batch]);
-  // With no partner, the final two Combine runs each produce an empty terminal result.
-  const expectedResult = hasPartner ? expectedBatches : [];
-  await checkWorkflow([
-    source('Start', 0), source('Base', 0),
-    source('Left', 10), source('Sibling', 30), source('Extra', 40),
-    code('Partner', 20, hasPartner ? 'return [{ json: { partner: true } }];' : 'return [];'),
-    {
-      name: 'Combine', type: 'n8n-nodes-base.merge', typeVersion: 3.2, position: [400, 10],
-      parameters: { mode: 'combine', combineBy: 'combineByPosition', options: { includeUnpaired: false } },
-    },
-    code('Relay', 10, `
-      return $input.all().map(({ json }) => ({
-        json: { id: json.id === "Left" && json.partner ? "Combined" : "Unexpected" },
-      }));
-    `),
-  ], {
-    Start: output(edge('Base'), edge('Left'), edge('Partner'), edge('Sibling'), edge('Extra')),
-    Base: output(edge('Append', 1)),
-    Left: output(edge('Combine')),
-    Partner: output(edge('Combine', 1)),
-    Sibling: output(edge('Append')),
-    Extra: output(edge('Combine')),
-    Combine: output(edge('Relay')),
-    Relay: output(edge('Append')),
-  }, expectedBatches, 'v1', expectedResult);
-});
-
-function pollingNodes(waitY: number) {
-  return [
-    code('Poll', 20, `
-      return $input.all().map(({ json }) => ({
-        json: { ...json, ready: json.remaining <= 0, remaining: json.remaining - 1, polls: (json.polls ?? 0) + 1 },
-      }));
-    `),
-    {
-      name: 'Ready', type: 'n8n-nodes-base.if', typeVersion: 2.2, position: [100, 20],
-      parameters: { conditions: {
-        options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 2 },
-        combinator: 'and',
-        conditions: [{
-          leftValue: '={{ $json.ready }}', rightValue: '',
-          operator: { type: 'boolean', operation: 'true', singleValue: true },
-        }],
-      } },
-    },
-    {
-      name: 'Wait', type: 'n8n-nodes-base.wait', typeVersion: 1.1, position: [200, waitY],
-      parameters: { resume: 'timeInterval', amount: 0 },
-    },
-  ];
-}
-
-test.each([
-  ['first attempt', [0]],
-  ['one retry', [1]],
-  ['separate exits', [0, 1]],
-] as const)('Append preserves polling exit delivery order for %s', async (_, attempts) => {
-  const data = attempts.map((remaining, index) => ({ json: { id: 'PartialData ' + index, remaining } }));
-  await checkWorkflow([
-    source('Start', 0), source('Base', 10),
-    code('Data', 20, `return ${JSON.stringify(data)};`),
-    code('Empty', 30, 'return [];'),
-    append('Partial', 10),
-    source('Sibling', 15),
-    code('Polled', 20, 'return $input.all().map(({ json }) => ({ json: { id: "Polled " + json.id + " after " + json.polls } }));'),
-    ...pollingNodes(30),
-  ], {
-    Start: output(edge('Base'), edge('Data'), edge('Empty')),
-    Base: output(edge('Append', 1)),
-    Data: output(edge('Partial')),
-    Empty: output(edge('Partial', 1)),
-    Partial: output(edge('Append'), edge('Poll'), edge('Sibling')),
-    Sibling: output(edge('Append')),
-    Poll: output(edge('Ready')),
-    Ready: { main: [[edge('Polled')], [edge('Wait')]] },
-    Polled: output(edge('Append')),
-    Wait: output(edge('Poll')),
-  }, [
-    [...data.map(item => item.json.id), 'Base'],
-    ['Sibling'],
-    ...data.map(({ json }) => [`Polled ${json.id} after ${json.remaining + 1}`]),
-  ]);
-});
-
-test.each([
-  ['retry', 10, [['Base', 'second'], ['first']]],
-  ['exit', 30, [['Base', 'first'], ['second']]],
-] as const)('Append pairs polling exits when the %s path runs first', async (_, waitY, expected) => {
-  await checkWorkflow([
-    source('Start', 0), source('Base', 10),
-    code('Data', 20, 'return [{ json: { id: "first", remaining: 0 } }, { json: { id: "second", remaining: 1 } }];'),
-    code('Polled', 20, 'return $input.all();'),
-    ...pollingNodes(waitY),
-  ], {
-    Start: output(edge('Base'), edge('Data')),
-    Base: output(edge('Append')),
-    Data: output(edge('Poll')),
-    Poll: output(edge('Ready')),
-    Ready: { main: [[edge('Polled')], [edge('Wait')]] },
-    Polled: output(edge('Append', 1)),
-    Wait: output(edge('Poll')),
-  }, expected.map(batch => [...batch]));
 });

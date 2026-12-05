@@ -44,7 +44,7 @@ export function emitPollingLoop(
     edge.source === loop.decision && edge.output === repeatPort
   );
   const runner = trackedEntry ? 'appendBatches.runPollingLoop' : 'ctx.runPollingLoop';
-  const inputArgs = trackedEntry ? `${JSON.stringify(trackedEntry)}, ${trackedRetry!.priority}` :
+  const inputArgs = trackedEntry ? `${JSON.stringify(trackedEntry)}, ${trackedRetry?.priority ?? 0}` :
     'ctx.getNodeOutputBatches(' + JSON.stringify(initial.sourceNode) + ', ' + initial.outputIndex + ')';
   let body = '';
   for (const [index, name] of loop.nodes.entries()) {

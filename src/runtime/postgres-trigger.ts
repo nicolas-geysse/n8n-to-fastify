@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import type { N8nItem } from './n8n-helper';
 
 export interface PostgresTriggerOptions {
@@ -44,7 +43,8 @@ export async function startPostgresTrigger(
 ): Promise<() => Promise<void>> {
   const connectionString = process.env.POSTGRES_TRIGGER_URL;
   if (!connectionString) throw new Error('POSTGRES_TRIGGER_URL is required for Postgres Trigger nodes');
-  const { Client } = createRequire(import.meta.url)('pg') as { Client: new (config: ConnectionSettings) => Connection };
+  // Keep the optional driver visible to Bun's executable bundler.
+  const { Client } = await import('pg' as string) as { Client: new (config: ConnectionSettings) => Connection };
   const settings = {
     connectionString, connectionTimeoutMillis: options.connectionTimeoutMillis,
     query_timeout: options.connectionTimeoutMillis, keepAlive: true,

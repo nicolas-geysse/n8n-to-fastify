@@ -95,6 +95,30 @@ export function createRequestForm(item: N8nItem, parts: RequestFormPart[]): Form
   return form;
 }
 
+function dispositionFileName(header: string | null): string | undefined {
+  if (!header) return undefined;
+  let filename: string | undefined;
+  let extendedFilename: string | undefined;
+  for (const [, key, quoted, token] of header.matchAll(/;\s*([\w*-]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s;,"]+))(?=\s*(?:;|$))/g)) {
+    const parameter = key.toLowerCase();
+    if (parameter === 'filename') filename = quoted === undefined ? token : quoted.replace(/\\(.)/g, '$1');
+    if (parameter === 'filename*' && token) {
+      const encoded = /^UTF-8'[^']*'(.*)$/i.exec(token)?.[1];
+      if (encoded !== undefined) {
+        try {
+          extendedFilename = decodeURIComponent(encoded);
+        } catch {
+          // Use the regular filename when the extended value is malformed.
+        }
+      }
+    }
+  }
+  const basename = posix.basename((extendedFilename || filename || '').replace(/\\/g, '/'));
+  if (basename && basename !== '.' && basename !== '..' && !/[\u0000-\u001f\u007f]/.test(basename)) {
+    return basename;
+  }
+}
+
 export async function readFileResponse(
   response: Response,
   requestUrl: string,
@@ -105,13 +129,14 @@ export async function readFileResponse(
 ): Promise<N8nItem> {
   const bytes = new Uint8Array(await response.arrayBuffer());
   const mimeType = response.headers.get('content-type')?.split(';', 1)[0].trim() || 'application/octet-stream';
-  const binary = createBinaryData(bytes, '', mimeType);
+  const headerFileName = dispositionFileName(response.headers.get('content-disposition'));
+  const binary = createBinaryData(bytes, headerFileName ?? '', mimeType);
   const extension = binary.fileExtension;
   const urlFileName = new URL(requestUrl).pathname.split('/').at(-1) || undefined;
   // A custom MIME type can still carry a useful filename in the URL.
-  const fileName = extension && !urlFileName?.endsWith('.' + extension)
+  const fileName = headerFileName ?? (extension && !urlFileName?.endsWith('.' + extension)
     ? `${outputProperty}.${extension}`
-    : urlFileName;
+    : urlFileName);
   const fileExtension = extension ?? (fileName && (posix.extname(fileName).slice(1) || undefined));
 
   let json = item.json;

@@ -96,7 +96,6 @@ Place a `.env` file in the generated service directory and run `bun run start` f
 | **Webhook** | Native Fastify route handler (`GET`, `POST`, `PUT`, `DELETE`, `ALL`) |
 | **Respond to Webhook** | `reply.code(status).send(payload)` with JSON/Text support |
 | **Code / Function** | Native async JavaScript execution with `$input`, `$json`, `$env`, and `$('Node')` bindings |
-| **Code node parameters** | `$('Node').params` reads the referenced node's exported settings, including nested expression strings and settings of skipped nodes. Workflows that use Code node lookups embed the exported `parameters` objects so the node name can be chosen at runtime. |
 | **Code on Error** | JavaScript Code running once for all items can emit `json.error` through its regular output |
 | **Code HTTP helper** | `this.helpers.httpRequest` supports HTTP(S) with `url`, `method`, `headers`, JSON or string `body`, `json`, `timeout`, `returnFullResponse`, and `ignoreHttpStatusErrors` |
 | **Disabled nodes** | Skips detached nodes and passes a single main input through to output 0 |
@@ -183,7 +182,7 @@ export default ({ items, parameters }) => items.map((_, index) => ({
 }));
 ```
 
-Use a trusted, self-contained `.mjs` or `.ts` module. The compiler copies selected modules into the generated service and merges their optional `dependencies` into its package manifest. Each adapter receives the input batch, basic `node` metadata, and a `parameters(index = 0)` function that evaluates the listed top-level parameters using the workflow context. Adapters return an array of n8n items for main output 0, synchronously or asynchronously. For multiple main outputs, set `outputCount` in the manifest and return one item array per port in port order. Return an empty array for a port that emits no items. Read credentials from the runtime environment. Set `handlesRetries` to `true` when the module implements retry behavior using `node.retryOnFail`, `node.maxTries`, and `node.waitBetweenTries`.
+Use a trusted, self-contained `.mjs` or `.ts` module. The compiler copies selected modules into the generated service and merges their optional `dependencies` into its package manifest. Each adapter receives the input batch, basic `node` metadata, and a `parameters(index = 0)` function that evaluates the listed top-level parameters using the workflow context. Adapters return an array of n8n items for main output 0, synchronously or asynchronously. For multiple main outputs, set \`outputCount\` in the manifest and return one item array per port in port order. Return an empty array for a port that emits no items. Read credentials from the runtime environment. Set `handlesRetries` to `true` when the module implements retry behavior using `node.retryOnFail`, `node.maxTries`, and `node.waitBetweenTries`.
 
 ---
 

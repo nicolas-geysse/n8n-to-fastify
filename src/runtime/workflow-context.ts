@@ -1,9 +1,10 @@
 import { N8nItem } from './n8n-helper';
 import { ItemMatching } from './item-matching';
 import { WorkflowTrace } from './workflow-trace';
-import type { NodeTraceSink } from './workflow-trace';
+import type { NodeTraceSink, WorkflowTraceSink } from './workflow-trace';
 
 export interface NodeAccessor {
+  readonly isExecuted: boolean;
   item?: N8nItem;
   first: () => N8nItem | undefined;
   all: () => N8nItem[];
@@ -47,11 +48,20 @@ export class WorkflowContext {
   private readonly trace?: WorkflowTrace;
   public webhookResponse?: { statusCode: number; body: any; headers?: Record<string, string> };
 
-  constructor(traceSink?: NodeTraceSink) {
-    if (!traceSink && process.env.N8N_TO_FASTIFY_TRACE === '1') {
-      traceSink = event => console.info(JSON.stringify(event));
+  constructor(nodeTraceSink?: NodeTraceSink, workflowTraceSink?: WorkflowTraceSink) {
+    if (workflowTraceSink) {
+      this.trace = new WorkflowTrace(workflowTraceSink);
+    } else if (nodeTraceSink) {
+      this.trace = new WorkflowTrace(event => {
+        if (event.type === 'workflow.node') return nodeTraceSink(event);
+      });
+    } else if (process.env.N8N_TO_FASTIFY_TRACE === '1') {
+      this.trace = new WorkflowTrace(event => console.info(JSON.stringify(event)));
     }
-    if (traceSink) this.trace = new WorkflowTrace(traceSink);
+  }
+
+  public startExecutionTrace(workflowId: string) {
+    return this.trace?.startExecution(workflowId);
   }
 
   public startNodeTrace(workflowId: string, nodeId: string, nodeName: string) {
@@ -241,8 +251,7 @@ export class WorkflowContext {
     preserveOutputs = false,
   ): Promise<void> {
     if (preserveOutputs && !initialBatches.some(batch => batch.length)) return;
-    const priorTargets = preserveOutputs ? this.pollingExitBatches.get(plan.entry) : undefined;
-    const byTarget = priorTargets ?? new Map<string, N8nItem[][]>();
+    const byTarget = (preserveOutputs ? this.pollingExitBatches.get(plan.entry) : undefined) ?? new Map<string, N8nItem[][]>();
     const exits = new Map<string, Map<number, N8nItem[][]>>();
     if (preserveOutputs) {
       for (const [name] of plan.boundaryRoutes) {
@@ -352,8 +361,10 @@ export class WorkflowContext {
   }
 
   public getNode(nodeName: string): NodeAccessor {
+    const context = this;
     const items = this.nodeOutputs.get(nodeName) || [];
     return {
+      get isExecuted() { return context.hasExecutedNode(nodeName); },
       item: items[0],
       first: () => items[0],
       all: () => items,

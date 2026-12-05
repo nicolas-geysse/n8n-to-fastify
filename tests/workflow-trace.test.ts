@@ -6,8 +6,9 @@ import Fastify from 'fastify';
 import { WorkflowParser } from '../src/compiler/parser';
 import { CodeGenerator } from '../src/compiler/code-generator';
 import { RouteGenerator } from '../src/compiler/route-generator';
-import type { NodeTraceEvent } from '../src/runtime/workflow-trace';
+import type { WorkflowTraceEvent } from '../src/runtime/workflow-trace';
 import { WorkflowContext } from '../src/runtime/workflow-context';
+import { createWorkflowStopError } from '../src/runtime/stop-and-error';
 
 test('opt-in traces capture the generated webhook paths without exposing payloads or errors', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'n2f-trace-'));
@@ -59,7 +60,6 @@ test('opt-in traces capture the generated webhook paths without exposing payload
     const { registerCompiledRoutes } = await import(path.join(service, 'routes', 'index.ts'));
     const fastify = Fastify();
     await fastify.register(registerCompiledRoutes);
-    const address = await fastify.listen({ port: 0, host: '127.0.0.1' });
 
     const replay = async (trace: string) => {
       const captured: string[] = [];
@@ -70,14 +70,14 @@ test('opt-in traces capture the generated webhook paths without exposing payload
       const responses: Array<{ statusCode: number; result?: unknown }> = [];
       try {
         for (const reject of [false, true]) {
-          const response = await fetch(`${address}/webhook/trace`, {
+          const response = await fastify.inject({
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ reject, value: 'fixture-input-detail' }),
+            url: '/webhook/trace',
+            payload: { reject, value: 'fixture-input-detail' },
           });
           responses.push({
-            statusCode: response.status,
-            ...(response.status === 200 ? { result: await response.json() } : {}),
+            statusCode: response.statusCode,
+            ...(response.statusCode === 200 ? { result: response.json() } : {}),
           });
         }
       } finally {
@@ -89,8 +89,7 @@ test('opt-in traces capture the generated webhook paths without exposing payload
       expect(rawOutput).not.toContain('fixture-error-detail');
       const events = captured
         .filter(Boolean)
-        .map(line => JSON.parse(line))
-        .filter(line => line.type === 'workflow.node') as NodeTraceEvent[];
+        .map(line => JSON.parse(line)) as WorkflowTraceEvent[];
       return { events, responses };
     };
 
@@ -109,9 +108,23 @@ test('opt-in traces capture the generated webhook paths without exposing payload
       )).toBe(true);
       for (const event of enabled.events) {
         if ('durationMs' in event) expect(event.durationMs).toBeGreaterThanOrEqual(0);
+        expect(new Date(event.timestamp).toISOString()).toBe(event.timestamp);
       }
 
-      const stable = enabled.events.map(event => [
+      const executionIds = [...new Set(enabled.events.map(event => event.executionId))];
+      for (const [index, id] of executionIds.entries()) {
+        const execution = enabled.events.filter(event => event.executionId === id);
+        expect(execution.map(event => event.sequence)).toEqual(execution.map((_, index) => index + 1));
+        const expected = index === 0 ? 'completed' : 'error';
+        const lifecycle = execution.filter(event => event.type === 'workflow.execution');
+        expect(lifecycle).toEqual([execution[0], execution.at(-1)!]);
+        expect(lifecycle.map(event => event.status)).toEqual(['started', expected]);
+        const terminal = lifecycle[1];
+        expect('durationMs' in terminal).toBe(true);
+        if (terminal.status === 'error') expect(terminal.errorCode).toBe('WORKFLOW_ERROR');
+      }
+
+      const stable = enabled.events.filter(event => event.type === 'workflow.node').map(event => [
         event.nodeId, event.status, ...('outputs' in event ? event.outputs.map(({ port, itemCount }) => [port, itemCount]) : []),
       ]);
       expect(stable).toEqual([
@@ -139,22 +152,60 @@ test('opt-in traces capture the generated webhook paths without exposing payload
 });
 
 test('nested workflows share the execution ID and record their own outputs', () => {
-  const events: NodeTraceEvent[] = [];
-  const context = new WorkflowContext(event => { events.push(event); });
+  const events: WorkflowTraceEvent[] = [];
+  const context = new WorkflowContext(undefined, event => { events.push(event); });
+  const finishExecution = context.startExecutionTrace('parent');
   const finishParent = context.startNodeTrace('parent', 'call', 'Shared name');
+  expect(context.startExecutionTrace('child')).toBeUndefined();
   const finishChild = context.startNodeTrace('child', 'step', 'Shared name');
   context.setNodeOutput('Shared name', [{ json: {} }, { json: {} }], 1);
   finishChild?.('completed');
   context.setNodeOutput('Shared name', [{ json: {} }], 0);
   finishParent?.('completed');
+  finishExecution?.('completed');
 
   expect(new Set(events.map(event => event.executionId)).size).toBe(1);
-  expect(events.filter(event => event.status === 'completed').map(event => [
+  expect(events.filter(event => event.type === 'workflow.execution').map(event => [
+    event.workflowId, event.status, event.sequence,
+  ])).toEqual([
+    ['parent', 'started', 1],
+    ['parent', 'completed', 6],
+  ]);
+  expect(events.filter(event => event.type === 'workflow.node' && event.status === 'completed').map(event => [
     event.workflowId, event.nodeId, event.outputs,
   ])).toEqual([
     ['child', 'step', [{ port: 1, itemCount: 2 }]],
     ['parent', 'call', [{ port: 0, itemCount: 1 }]],
   ]);
+});
+
+test('execution error events expose only allowlisted classifications', () => {
+  const cases: Array<[unknown, string]> = [
+    [createWorkflowStopError('errorMessage', 'OCR_PROVIDERS_EXHAUSTED'), 'OCR_PROVIDERS_EXHAUSTED'],
+    [createWorkflowStopError('errorMessage', 'OCR_PROVIDERS_EXHAUSTED private'), 'WORKFLOW_STOP'],
+    [new TypeError('private', { cause: Object.assign(new Error('private'), { code: 'ETIMEDOUT' }) }), 'ETIMEDOUT'],
+    [new TypeError('private'), 'TYPE_ERROR'],
+    [Object.assign(new Error('private'), { code: 'private' }), 'WORKFLOW_ERROR'],
+    ['private', 'WORKFLOW_ERROR'],
+  ];
+  const events: WorkflowTraceEvent[] = [];
+  const context = new WorkflowContext(undefined, event => { events.push(event); });
+  for (const [error] of cases) context.startExecutionTrace('root')?.('error', error);
+
+  const errors = events.filter(event => event.type === 'workflow.execution' && event.status === 'error');
+  expect(errors.map(event => event.errorCode)).toEqual(cases.map(([, code]) => code));
+  expect(errors.map(event => event.sequence)).toEqual(cases.map(() => 2));
+  expect(new Set(errors.map(event => event.executionId)).size).toBe(cases.length);
+  expect(JSON.stringify(events)).not.toContain('private');
+});
+
+test('the original custom trace sink receives only node events', () => {
+  const eventTypes: string[] = [];
+  const context = new WorkflowContext(event => { eventTypes.push(event.type); });
+  const finish = context.startExecutionTrace('root');
+  context.skipNodeTrace('root', 'skip', 'Skip');
+  finish?.('completed');
+  expect(eventTypes).toEqual(['workflow.node']);
 });
 
 test('generated trace blocks preserve multiline literals from Code nodes', async () => {

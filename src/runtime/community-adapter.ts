@@ -8,21 +8,16 @@ export interface CommunityNodeExecution {
 
 type Execute = (context: CommunityNodeExecution) => unknown;
 
+function isItemBatch(items: unknown): items is N8nItem[] {
+  return Array.isArray(items) && items.every(item => item?.json && typeof item.json === 'object');
+}
+
 export async function executeCommunityAdapter(execute: Execute, context: CommunityNodeExecution): Promise<N8nItem[]> {
   const items = await execute(context);
-  if (!Array.isArray(items) || items.some(item => !item || !item.json || typeof item.json !== 'object')) {
+  if (!isItemBatch(items)) {
     throw new Error('Community adapter must return an array of n8n items');
   }
   return items;
-}
-
-function isItemBatch(items: unknown): items is N8nItem[] {
-  if (!Array.isArray(items)) return false;
-  for (const item of items) {
-    if (!item || typeof item !== 'object' || Array.isArray(item) ||
-        !item.json || typeof item.json !== 'object' || Array.isArray(item.json)) return false;
-  }
-  return true;
 }
 
 export async function executeCommunityAdapterPorts(
